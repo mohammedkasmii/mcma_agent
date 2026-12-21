@@ -26,6 +26,10 @@ if ($LASTEXITCODE -ne 0) { throw "Certificate enrollment failed." }
 
 Enter the P12 password twice at the hidden prompts. It is never a command
 argument, environment value, plaintext password file, or platform upload.
+For a long password, append `--password-window` to the install command.
+A local window accepts paste and has an **Afficher le mot de passe**
+checkbox. Both fields start masked; revealing them affects only this
+window and does not echo the password to PowerShell.
 Output contains only the certificate fingerprint and expiry. Compare them
 with the agency's certificate, then restart the runner.
 

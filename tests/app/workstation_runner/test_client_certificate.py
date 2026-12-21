@@ -191,6 +191,46 @@ def test_cli_uses_hidden_password_prompts_and_reports_no_secret(tmp_path, bundle
     assert path.read_bytes() == bundle
 
 
+def test_cli_password_window_installs_without_echoing_or_using_terminal_getpass(tmp_path, bundle, monkeypatch, capsys):
+    path = factory.write_owner_only(tmp_path / "source.p12", bundle)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(module, "select_production_crypto_backend", Backend)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(module, "_prompt_password_window", lambda: factory.TEST_PASSPHRASE)
+    monkeypatch.setattr(module.getpass, "getpass", lambda *args: pytest.fail("terminal prompt used"))
+    assert module.main(["install", str(path), "--password-window"]) == 0
+    output = capsys.readouterr()
+    assert factory.TEST_PASSPHRASE not in output.out + output.err
+
+
+def test_password_window_starts_masked_and_can_reveal_and_confirm(tk_root, capsys):
+    from tkinter import ttk
+
+    def fill_dialog():
+        frame = tk_root.winfo_children()[0]
+        entries = [w for w in frame.winfo_children() if isinstance(w, ttk.Entry)]
+        assert len(entries) == 2
+        assert all(w.cget("show") == "*" for w in entries)
+        for entry in entries:
+            entry.insert(0, factory.TEST_PASSPHRASE)
+        toggle = next(w for w in frame.winfo_children() if isinstance(w, ttk.Checkbutton))
+        toggle.invoke()
+        assert all(w.cget("show") == "" for w in entries)
+        buttons = [w for w in frame.winfo_children() if isinstance(w, ttk.Frame)][0]
+        next(w for w in buttons.winfo_children() if w.cget("text") == "Confirmer").invoke()
+
+    tk_root.after(0, fill_dialog)
+    assert module._prompt_password_window(tk_root) == factory.TEST_PASSPHRASE
+    output = capsys.readouterr()
+    assert factory.TEST_PASSPHRASE not in output.out + output.err
+
+
+def test_password_window_cancel_does_not_install(tk_root):
+    tk_root.after(0, tk_root.quit)
+    with pytest.raises(ClientCertificateError, match="cancelled"):
+        module._prompt_password_window(tk_root)
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows DPAPI only")
 def test_real_dpapi_protects_certificate_and_password_and_reopens(tmp_path, bundle):
     path = tmp_path / "certificate.bin"
