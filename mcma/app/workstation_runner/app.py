@@ -349,13 +349,12 @@ def _run_with_mutex_held(config: RunnerConfig | None) -> int:
     # Release-blocker correction: PRODUCTION contracts, from
     # mcma.portal.sinauto_contracts.identity_read_contracts -- never
     # mcma.portal.pilot_contracts (permanently mock-only). Only the fixed
-    # search-page/search-request routes are named here; the one mission-
-    # open route a real dossier resolves to is constructed and authorized
-    # DYNAMICALLY, per search, by ReadCapability.open() itself (see
+    # search-page/search-request routes are named here; the two per-
+    # mission routes a real dossier resolves to are constructed and
+    # authorized at runtime, per search, by the SinAuto reader (see
     # perform_dry_run_identity_check's own docstring and
-    # mcma.portal.interception.ReadOnlyMissionPolicyController) -- no
-    # wildcard route, no regex allowlist, and no client/dossier value is
-    # ever used directly as a URL.
+    # mcma.portal.sinauto_mission_read) -- no wildcard route, no regex
+    # allowlist, and no client/dossier value is ever used directly as a URL.
     _read_contracts = identity_read_contracts(DEFAULT_SINAUTO_HOST)
 
     async def _check_identity_read_only(account_id, storage_state, expected_identity, matricule):
@@ -363,10 +362,13 @@ def _run_with_mutex_held(config: RunnerConfig | None) -> int:
             registration=expected_identity.registration,
             insurer_reference=expected_identity.insurer_reference,
             id_sinistre=expected_identity.id_sinistre,
+            mission_reference=expected_identity.mission_reference,
+            claim_reference=expected_identity.claim_reference,
         )
-        identifiers = SearchIdentifiers(matricule=matricule)
+        # The reader derives its own search input (the plate's serial
+        # number) from the plan identity; `matricule` is not needed here.
         return await perform_dry_run_identity_check(
-            account_id, storage_state, portal_identity, identifiers, _read_contracts,
+            account_id, storage_state, portal_identity, _read_contracts,
         )
 
     _workflow_registry = default_registry()
@@ -432,6 +434,8 @@ def _run_with_mutex_held(config: RunnerConfig | None) -> int:
             registration=expected.registration,
             insurer_reference=expected.insurer_reference,
             id_sinistre=expected.id_sinistre,
+            mission_reference=expected.mission_reference,
+            claim_reference=expected.claim_reference,
         )
         identifiers = SearchIdentifiers(matricule=expected.registration.raw)
         writer_plan = WriterPlanData(
@@ -502,6 +506,8 @@ def _run_with_mutex_held(config: RunnerConfig | None) -> int:
             registration=expected.registration,
             insurer_reference=expected.insurer_reference,
             id_sinistre=expected.id_sinistre,
+            mission_reference=expected.mission_reference,
+            claim_reference=expected.claim_reference,
         )
         writer_plan = WriterPlanData(
             repair_workflow=plan.repair_workflow,

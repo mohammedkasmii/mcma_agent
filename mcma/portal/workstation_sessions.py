@@ -56,13 +56,11 @@ from enum import Enum
 from typing import Sequence
 
 from mcma.portal.browser import launch_browser
-from mcma.portal.capabilities import (
-    ReadCapability, SearchIdentifiers, SessionMaterial, _observe_session_state, open_login_session, open_reader,
-    portal_origin,
-)
+from mcma.portal.capabilities import SessionMaterial, _observe_session_state, open_login_session, portal_origin
 from mcma.portal.contracts import RouteContract
-from mcma.portal.identity import ExpectedIdentity, IdentityMismatch, verify_identity
+from mcma.portal.identity import ExpectedIdentity
 from mcma.portal.session import open_guarded_context
+from mcma.portal.sinauto_mission_read import IdentityNotConfirmed, read_mission_identity, require_complete_identity
 from mcma.portal.sinauto_contracts import (
     DEFAULT_SINAUTO_HOST, auth_contracts, category_discovery_contracts,
 )
@@ -256,96 +254,56 @@ class DryRunIdentityCheckFailed(Exception):
         self.reason = f"DRY_RUN_IDENTITY_CHECK_FAILED_{cause_type}"
 
 
-class _AlwaysValidLease:
-    """A trivial LeaseHandle stand-in (mcma.portal.capabilities.LeaseHandle
-    is a structural Protocol: an `account_id` attribute plus an async
-    `assert_valid()`) -- open_reader() requires one, but no REAL
-    cross-process account lease is needed here. A workstation's own
-    dispatch-level guarantees (at most one active assignment per runner,
-    at most one runner per employee -- mcma.app.runners.dispatch/registry)
-    already give this account exclusive use of THIS one physical machine's
-    browser; there is no other process that could ever race it for the
-    same account's session the way the central server's shared
-    account_leases table exists to arbitrate."""
-
-    __slots__ = ("account_id",)
-
-    def __init__(self, account_id: str) -> None:
-        self.account_id = account_id
-
-    async def assert_valid(self) -> None:
-        return None
-
-
 async def perform_dry_run_identity_check(
     account_id: str,
     storage_state: dict,
     expected_identity: ExpectedIdentity,
-    search_identifiers: SearchIdentifiers,
     contracts: Sequence[RouteContract],
 ) -> bool:
     """The real read-only identity gate for the workstation DRY_RUN
-    executor (Phase 1C-B, item E; mirrors mcma.execution.runner's own
-    _observe_and_verify_identity, minus the central-DB account lease no
-    single workstation needs -- see _AlwaysValidLease above): opens a
-    HEADLESS browser, applies `storage_state` purely in memory (never
-    written to disk here), searches for `search_identifiers`, requires
-    EXACTLY one candidate, opens it, observes identity, and verifies it
-    against `expected_identity` via the existing identity verifier.
+    executor. Opens a HEADLESS browser, applies `storage_state` purely in
+    memory (never written to disk here), and runs the captured SinAuto
+    MCMA read flow (mcma.portal.sinauto_mission_read): the four-field
+    search, exactly one row matching the full plate and both report
+    references, the two-ID open with its exact 302, the empty-body form
+    load, and the form's IDs, mission reference and plate checked against
+    the selected row and the dossier.
 
-    Returns True only on a positive match; False for every read that
-    SUCCEEDED but did not positively confirm identity -- no candidate,
-    more than one (ambiguity is never resolved by guessing), or an
-    identity mismatch. Raises DryRunIdentityCheckFailed for every
-    OPERATIONAL failure instead (session could not be applied, or the
-    search/open/observe read itself failed) -- this module makes no
-    mapping to the fixed FINISH_RESULTS enum itself (that enum belongs to
-    the lightweight mcma.app.workstation_runner.dry_run_executor, which
-    must never import mcma.portal; see this module's own docstring on
-    that duplication-over-cross-layer-import boundary).
+    `contracts` is the fixed search-page/search pair from
+    mcma.portal.sinauto_contracts.identity_read_contracts. The two
+    per-candidate routes are built inside the reader from validated
+    integers; nothing here takes a route, URL, selector or script.
 
-    Never mutates the portal: only ReadCapability's read-only operations
-    are ever called. The context is closed on every exit path -- success,
-    no/ambiguous candidate, identity mismatch, an operational failure, or
-    task cancellation (asyncio.CancelledError is a BaseException, never
-    caught here as an ordinary Exception, and propagates once the
-    `finally` below has run)."""
+    Returns True only on a positive match. Returns False for a read that
+    worked but did not confirm identity (no row, several, conflicting or
+    missing evidence, a form that disagrees) -- decided before any browser
+    launch when the dossier itself lacks a reference. Raises
+    DryRunIdentityCheckFailed (cause TYPE name only) for every operational
+    failure: the session could not be applied, a response was malformed,
+    a redirect was not the captured one, or the network policy blocked an
+    unexpected request. asyncio.CancelledError propagates after cleanup.
+
+    Never mutates the portal: the reader has no write step at all."""
     account_id = _require_known_account(account_id)
     if not isinstance(storage_state, dict):
         raise InvalidWorkstationStorageState()
+    if not isinstance(expected_identity, ExpectedIdentity):
+        raise TypeError("perform_dry_run_identity_check() requires a portal ExpectedIdentity")
     host = DEFAULT_SINAUTO_HOST
+    frozen_contracts = tuple(contracts)
+    try:
+        require_complete_identity(expected_identity)
+    except IdentityNotConfirmed:
+        return False  # the dossier cannot be identified; no browser is launched
 
     async with launch_browser(headless=True) as browser:
         try:
-            # dynamic_mission_authorization=True (Phase 1C-B release-
-            # blocker correction): `contracts` here carries ONLY the
-            # fixed search-page/search-request routes (mcma.portal.
-            # sinauto_contracts.identity_read_contracts) -- the ONE
-            # mission-open route this specific search resolves to is
-            # constructed and authorized at runtime, inside reader.open()
-            # itself, once search() has returned exactly one Candidate.
-            reader: ReadCapability = await open_reader(
-                browser, _AlwaysValidLease(account_id), contracts, host,
-                context_options={"storage_state": storage_state}, dynamic_mission_authorization=True,
+            await read_mission_identity(
+                browser, storage_state=storage_state, expected=expected_identity,
+                search_contracts=frozen_contracts, host=host,
             )
+        except IdentityNotConfirmed:
+            return False
         except Exception as exc:
             raise DryRunIdentityCheckFailed(type(exc).__name__) from None
-        try:
-            try:
-                candidates = await reader.search(search_identifiers)
-            except Exception as exc:
-                raise DryRunIdentityCheckFailed(type(exc).__name__) from None
-            if len(candidates) != 1:
-                return False  # no/ambiguous candidate -- never resolved by picking one
-            try:
-                await reader.open(candidates[0])
-                observed = await reader.observe_identity()
-            except Exception as exc:
-                raise DryRunIdentityCheckFailed(type(exc).__name__) from None
-            try:
-                verify_identity(expected_identity, observed)
-            except IdentityMismatch:
-                return False
-            return True
-        finally:
-            await reader.close()
+        return True

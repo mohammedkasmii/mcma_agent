@@ -125,6 +125,8 @@ def _to_portal_expected_identity(expected: PlanExpectedIdentity) -> PortalExpect
         registration=expected.registration,
         insurer_reference=expected.insurer_reference,
         id_sinistre=expected.id_sinistre,
+        mission_reference=expected.mission_reference,
+        claim_reference=expected.claim_reference,
     )
 
 

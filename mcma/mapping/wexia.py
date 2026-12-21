@@ -182,6 +182,38 @@ class WexiaObservationsExpert(_Base):
     as form-field content."""
 
     texte: Optional[str] = None
+    rapport_extractions: List["WexiaRapportExtraction"] = Field(default_factory=list)
+
+
+def _reference_text_or_none(v):
+    """A reference is text. A JSON number is accepted as its digits (an
+    extractor may emit a numeric claim number); any other type means the
+    value is unusable, which is recorded as absent -- never as a reason to
+    reject the whole dossier, and never guessed."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, str):
+        return v
+    return None
+
+
+class WexiaRapportExtraction(_Base):
+    """One extracted expert report. Only the two references the SinAuto
+    identity gate compares are typed: numero_dossier (the portal's
+    ReferenceMission) and numero_sinistre (the portal's ReferenceCie)."""
+
+    numero_dossier: Optional[str] = None
+    numero_sinistre: Optional[str] = None
+
+    @field_validator("numero_dossier", "numero_sinistre", mode="before")
+    @classmethod
+    def _references(cls, v):
+        return _reference_text_or_none(v)
+
+
+WexiaObservationsExpert.model_rebuild()
 
 
 class WexiaAssureur(_Base):

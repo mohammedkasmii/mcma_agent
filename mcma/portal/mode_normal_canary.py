@@ -46,6 +46,7 @@ expires, so the state can be reviewed.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import re
 import time
 from decimal import Decimal, InvalidOperation
@@ -422,6 +423,23 @@ class _Run:
         await self.lease()
 
 
+# NOT YET ON THE CAPTURED READ FLOW. The canary still identifies the
+# mission through the generic ReadCapability search/open, which is mock-
+# shaped: two search fields, a `data` array, and a one-ID link. Against the
+# real portal that yields no candidate, so a run ends IDENTITY_FAILED
+# before any write. Its policy therefore keeps admitting exactly the
+# search its reader sends. Moving it to mcma.portal.sinauto_mission_read's
+# captured flow (four fields, aaData, the two-ID open and its 302, the
+# page's getMission load) changes the canary's approved network policy and
+# is a separate, owner-approved increment.
+_CANARY_SEARCH_BODY_FIELDS = frozenset({"Matricule", "ReferenceCie"})
+
+
+def canary_search_contracts(host: str = DEFAULT_SINAUTO_HOST):
+    page, search = identity_read_contracts(host)
+    return page, dataclasses.replace(search, body_fields=_CANARY_SEARCH_BODY_FIELDS)
+
+
 async def run_mode_normal_golden_canary(
     storage_state: dict,
     *,
@@ -467,7 +485,7 @@ async def run_mode_normal_golden_canary(
         emit(WRITE_OUTCOME_WRITE_ABORTED, "PRECONDITION_LEASE_INVALID")
         return WRITE_OUTCOME_WRITE_ABORTED
 
-    search_contracts = identity_read_contracts(host)
+    search_contracts = canary_search_contracts(host)
     search_page_route = next(c.route for c in search_contracts if c.operation_type == "search_page")
 
     async with launcher(headless=False) as browser:

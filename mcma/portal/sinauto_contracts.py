@@ -153,6 +153,13 @@ NOTIFICATION_BODY_FIELDS: tuple[str, ...] = (
 )
 
 
+# The captured search body (manual network capture, 2026-12-21): the
+# portal's own search form posts these four fields, URL-encoded, with
+# X-Requested-With: XMLHttpRequest. The reader fills Matricule with the
+# plate's serial number and sends the other three blank.
+MISSION_SEARCH_BODY_FIELDS: tuple[str, ...] = ("ReferenceCie", "TypeMission", "Modereparation", "Matricule")
+
+
 def identity_read_contracts(host: str = DEFAULT_SINAUTO_HOST, entity: str = "MCMA") -> tuple[RouteContract, ...]:
     """Phase 1C-B release-blocker correction: the reviewed PRODUCTION
     contract set for mcma.portal.capabilities.open_reader()'s read-only
@@ -189,8 +196,65 @@ def identity_read_contracts(host: str = DEFAULT_SINAUTO_HOST, entity: str = "MCM
         _c(
             host, f"{base}/expertise/FrontExpert/listeMissions", "POST",
             capability="read", operation_type="search",
-            content_type="application/x-www-form-urlencoded", body_fields=("Matricule", "ReferenceCie"),
+            content_type="application/x-www-form-urlencoded", body_fields=MISSION_SEARCH_BODY_FIELDS,
         ),
+    )
+
+
+# --------------------------------------------------------------------- #
+# The captured MCMA mission-open flow (LIVE_WRITE_EVIDENCE_MATRIX.md,
+# "MCMA Mode Normal read evidence", manual network capture 2026-12-21):
+#
+#   GET  .../gestionExpert/getSinistre/idSinistre/{S}/idMission/{M}/rubrique/gestionExpert-index
+#        -> 302 to .../gestionExpert/index -> 200 HTML
+#   POST .../gestionExpert/getMission/idMission/{M}  (empty body, XHR)
+#        -> 200 HTML fragment holding the mission form
+#
+# Both IDs come from ONE search result and are formatted from validated
+# integers only, so each contract names one exact path for one candidate.
+# --------------------------------------------------------------------- #
+
+MCMA_BASE = "/SinAuto_MCMA"
+MISSION_INDEX_ROUTE = f"{MCMA_BASE}/expertise/gestionExpert/index"
+MISSION_OPEN_OPERATION = "mission_open"
+MISSION_INDEX_OPERATION = "mission_index"
+MISSION_FORM_OPERATION = "mission_form"
+_MAX_PORTAL_ID = 999_999_999
+
+
+def require_portal_id(value: object) -> int:
+    """A strict positive bounded integer. Never echoes the raw value."""
+    if isinstance(value, bool) or not isinstance(value, int) or not (0 < value <= _MAX_PORTAL_ID):
+        raise ValueError("a SinAuto mission or sinistre id must be a positive bounded integer")
+    return value
+
+
+def mission_open_route(id_sinistre: int, id_mission: int) -> str:
+    return (
+        f"{MCMA_BASE}/expertise/gestionExpert/getSinistre/idSinistre/{require_portal_id(id_sinistre)}"
+        f"/idMission/{require_portal_id(id_mission)}/rubrique/gestionExpert-index"
+    )
+
+
+def mission_form_route(id_mission: int) -> str:
+    return f"{MCMA_BASE}/expertise/gestionExpert/getMission/idMission/{require_portal_id(id_mission)}"
+
+
+def mission_read_contracts(
+    host: str, id_sinistre: int, id_mission: int,
+) -> tuple[RouteContract, RouteContract, RouteContract]:
+    """The three per-candidate read routes, in order: the two-ID mission
+    open (a GET document navigation), the index page it redirects to (a
+    GET document navigation), and the empty-body form load (a POST). MCMA
+    only: the capture is MCMA's, and the workstation reader serves MCMA
+    accounts only."""
+    host = sinauto_allowed_host(host)
+    return (
+        _c(host, mission_open_route(id_sinistre, id_mission), "GET",
+           capability="read", operation_type=MISSION_OPEN_OPERATION),
+        _c(host, MISSION_INDEX_ROUTE, "GET", capability="read", operation_type=MISSION_INDEX_OPERATION),
+        _c(host, mission_form_route(id_mission), "POST",
+           capability="read", operation_type=MISSION_FORM_OPERATION),
     )
 
 

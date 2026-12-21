@@ -56,6 +56,40 @@ class IdSinistre:
         _require_non_blank(self.value, "IdSinistre")
 
 
+def _stripped_reference(value: object, name: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{name} must be a string")
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError(f"{name} must be a non-empty string")
+    return stripped
+
+
+@dataclass(frozen=True)
+class MissionReference:
+    """The portal's ReferenceMission, as the extracted report's
+    numero_dossier states it. SinAuto pads the value with trailing spaces,
+    so surrounding whitespace is dropped at construction; inner characters
+    are kept exactly."""
+
+    value: str
+
+    def __post_init__(self):
+        object.__setattr__(self, "value", _stripped_reference(self.value, "MissionReference"))
+
+
+@dataclass(frozen=True)
+class ClaimReference:
+    """The portal's ReferenceCie (the insurer's claim reference), as the
+    extracted report's numero_sinistre states it. Same whitespace rule as
+    MissionReference; the two types never compare equal to each other."""
+
+    value: str
+
+    def __post_init__(self):
+        object.__setattr__(self, "value", _stripped_reference(self.value, "ClaimReference"))
+
+
 @dataclass(frozen=True)
 class AccountId:
     value: str

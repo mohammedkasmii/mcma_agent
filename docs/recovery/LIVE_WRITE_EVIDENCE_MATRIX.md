@@ -14,9 +14,9 @@
 > recorded behaviour of the real portal, confirmed by a successful run.
 > The sections below are re-classified accordingly.
 >
-> What has NOT changed: no HTTP method, request body or response schema
-> was ever captured. A commit that drove the DOM successfully proves the
-> DOM, not the wire.
+> The golden commits establish DOM behavior. The later MCMA capture below
+> adds network evidence for navigation and reads. The row write requests
+> and their responses still need verification.
 
 ## Evidence levels (revised)
 
@@ -24,6 +24,8 @@
 |---|---|
 | `LIVE_TESTED_DOM_BEHAVIOR` | Present in `9a2c57c` or `8e5e4e6` and exercised in a successful real-portal run. |
 | `RECOVERED_NETWORK_EVIDENCE` | The golden code observed an actual request/response. |
+| `MANUAL_NETWORK_CAPTURE` | The operator observed the request or response in the browser during normal use. |
+| `PORTAL_SOURCE_EVIDENCE` | The supplied portal HTML defines the behavior or configures an endpoint. |
 | `UNCONFIRMED_NETWORK_DETAIL` | A wire-level fact nobody captured -- method, body keys, response schema. |
 | `MOCK_ONLY` | Exists solely in `mock_server.py` or fixtures. Never observed against SinAuto. |
 
@@ -47,8 +49,8 @@ substring* and `UNCONFIRMED_NETWORK_DETAIL` for everything else about it.
 | AJAX redraw wait after save | `LIVE_TESTED_DOM_BEHAVIOR` |
 | `CalculerMontantDommage` / `CalculerMntArrete` / `CalculerMontantTTC` / `CalculerMontantVetuste` invoked, plus the 10-selector event sweep | `LIVE_TESTED_DOM_BEHAVIOR` |
 | Summary selectors `#MontantReparation`, `#MontantArrete`, `#BaseIndemnite`, ... | `LIVE_TESTED_DOM_BEHAVIOR` (read) |
-| **`createRapportDefDet` endpoint** | `MOCK_ONLY` — zero occurrences in either golden commit |
-| Its path, method, content type, body keys, response schema | `UNCONFIRMED_NETWORK_DETAIL` |
+| **`/SinAuto_MCMA/expertise/gestionExpert/createRapportDefDet` configured as the table's save URL** | `PORTAL_SOURCE_EVIDENCE` |
+| Actual row write request, method, content type, complete body and response schema | `UNCONFIRMED_NETWORK_DETAIL` |
 | `#normal_row_<tempId>`, `#IdRubrique_<tempId>`, `#MontantHT_<tempId>` | `MOCK_ONLY` |
 
 The previous audit called the whole Mode Normal row lifecycle
@@ -83,12 +85,85 @@ not business rules.
 
 ## Still genuinely unconfirmed
 
-1. Every wire-level detail of both row-persistence calls.
-2. Whether `createRapportDefDet` exists on the real portal at all.
-3. Header field ids beyond `ValeurVenale` / `ValeurVenaleEstime`.
+1. The request and response for each row persistence call, including whether
+   the source-configured Mode Normal save URL succeeds.
+2. Category-specific TVA, vétusté and validation rules beyond the approved
+   business rules and the individual observed examples.
 
-These are observations, not decisions, and remain the job of
-`tools/capture_sinauto_write_evidence.py`.
+## MCMA Mode Normal read evidence (2026-12-21)
+
+| Observation | Evidence |
+|---|---|
+| Search from `/SinAuto_MCMA/expertise/frontExpert/` sent `POST /SinAuto_MCMA/expertise/FrontExpert/listeMissions` with `X-Requested-With: XMLHttpRequest` and URL-encoded fields `ReferenceCie`, `TypeMission`, `Modereparation` and `Matricule`. The captured search used the plate's serial-number prefix and left the other fields blank. | Manual network capture |
+| The search returned 200 and a JSON body with an `aaData` array, advertised as `text/html; charset=UTF-8`. Each observed result supplied `IdSinistre` and `IdMission` as distinct digit strings, `ReferenceCie`, a space-padded `ReferenceMission`, `Matricule` and the repair mode. | Manual network capture |
+| `GET /SinAuto_MCMA/expertise/gestionExpert/getSinistre/idSinistre/{idSinistre}/idMission/{idMission}/rubrique/gestionExpert-index` returned 302 to `/SinAuto_MCMA/expertise/gestionExpert/index`, which returned 200 HTML. | Manual network capture |
+| The page loaded the selected form via `POST /SinAuto_MCMA/expertise/gestionExpert/getMission/idMission/{idMission}` with an empty body and `X-Requested-With: XMLHttpRequest`. The response was a 200 HTML fragment. | Manual network capture |
+| The form exposes `#IdSinistre__I`, `#IdMission`, `#ReferenceMission__S` and `#MatriculeVeh`. The two numeric IDs were distinct. The editable `#ReferenceDossier` was empty. | Portal source evidence |
+| `POST /SinAuto_MCMA/expertise/gestionExpert/listeRapportDefDet` used form field `IdMission` and returned 200 with `{"aaData":[]}` for an empty mission. An existing mission returned rows with separate `IdRapportDefDet` and `IdRubrique`, a `LibRubrique` label, and `MontantHT`, `Taxe`, `MontantTTC`, `TauxVetuste` and `MontantVetuste` values. Amount strings in the sample had four decimal places, including `".0000"`. | Manual network capture |
+| `#RapportDetTable` configures create, update and delete endpoints. Its edit callback assigns the form's `IdMission` to the row, and the success callback reloads the table. | Portal source evidence |
+
+The dropdown response from
+`/SinAuto_MCMA/gestion/reparation/listeRubriqueFactureDet/` contained the
+following 28 entries. Quoted labels preserve the observed spaces and
+apostrophes. The evidence covers the observed MCMA catalog only.
+
+| `IdRubrique` | `LibRubrique` |
+|---|---|
+| `1` | `"FOURNITURES CARROSSERIE (ORIGINES)"` |
+| `2` | `"FOURNITURES CARROSSERIE (ADAPTABLES) "` |
+| `3` | `"FOURNITURES CARROSSERIE (RÉCUPÉRABLES)"` |
+| `4` | `"FOURNITURES MÉCANIQUE (ORIGINES)"` |
+| `5` | `"FOURNITURES MÉCANIQUE (ADAPTABLES)"` |
+| `6` | `"FOURNITURES MÉCANIQUE (RÉCUPÉRABLES)"` |
+| `7` | `"MAIN D'OEUVRE CARROSSERIE "` |
+| `8` | `"MAIN D''OEUVRE MÉCANIQUE"` |
+| `9` | `"MONTANT TOTAL"` |
+| `10` | `"FOURNITURES PEINTURE ET INGRÉDIENT (ORIGINES)"` |
+| `11` | `"FOURNITURES PEINTURE ET INGRÉDIENT (ADAPTABLES) "` |
+| `12` | `"MAIN D''OEUVRE PEINTURE "` |
+| `13` | `"FOURNITURES ÉLECTRIQUES (D'ORIGINE)"` |
+| `14` | `"FOURNITURES ÉLECTRIQUES (ADAPTABLES)"` |
+| `15` | `"FOURNITURES ÉLECTRIQUES (RÉCUPÉRABLES)"` |
+| `16` | `"PEINTURES ET INGRÉDIENTS"` |
+| `17` | `"PASSAGE AU MARBRE"` |
+| `18` | `"PARALLÉLISME ET ÉQUILIBRAGE"` |
+| `19` | `"RÉPARATION VITRE"` |
+| `20` | `"REMPLACEMENT VITRE"` |
+| `21` | `"RÉPARATION PARE-BRISE"` |
+| `22` | `"REMPLACEMENT PARE-BRISE"` |
+| `23` | `"RÉPARATION LUNETTE ARRIÈRE"` |
+| `24` | `"REMPLACEMENT LUNETTE ARRIÈRE"` |
+| `25` | `"COLLE"` |
+| `26` | `"KIT DE COLLE PB ET LA"` |
+| `27` | `"KIT DE COLLE VITRE"` |
+| `28` | `"MAIN D'OEUVRE ÉLECTRIQUE"` |
+
+All 28 IDs match the domain catalog. Labels for 3, 10, 11, 13–15, 26 and 27
+still differ after normalization. Select and reconcile rows by
+`IdRubrique` where the portal supplies it. Use normalized labels only as
+a fallback for display evidence. The current canary's label matching cannot
+recognize rubrique 3 from the observed label alone. Keep 10, 11 and 16
+distinct. The planner already excludes 9 from line assignment. The portal's
+behavior when 9 appears alongside detail rows still needs verification.
+The dropdown does not establish tax rates, depreciation rules or which
+entries are eligible for a given workflow.
+
+The current reader sends two form fields, expects a JSON `data` array and
+uses `IdMission` in the sinistre position of a one-ID link. An offline
+reproduction confirmed three independent mismatches. The exact route
+contract denies the observed four-field POST. The search parser yields no
+candidates for `aaData` while returning one for the same row under `data`.
+The current mission ID validator also rejects the captured string type.
+
+The next end-to-end test is a sanitized Playwright replay of the exact
+search, 302 and form load, before a workstation dry-run. A prefix search
+may return multiple rows. Require a unique match using the **full** plate
+and the dossier's references, then verify both IDs and the mission
+reference against the opened form. Cover observed padding for the region
+code and mission reference, missing and ambiguous results, and a response
+or form belonging to a different mission. For repair-row readback, use
+the captured empty and populated shapes to test ID matching and decimal
+parsing before testing any persistence.
 
 ---
 

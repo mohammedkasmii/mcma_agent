@@ -42,7 +42,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
-from mcma.domain.values import IdSinistre, InsurerReference, RegistrationPlate
+from mcma.domain.values import ClaimReference, IdSinistre, InsurerReference, MissionReference, RegistrationPlate
 
 
 @dataclass(frozen=True)
@@ -53,10 +53,19 @@ class ExpectedIdentity:
     registration: RegistrationPlate
     insurer_reference: Optional[InsurerReference] = None
     id_sinistre: Optional[IdSinistre] = None
+    # The extracted report's numero_dossier / numero_sinistre. Only the
+    # SinAuto mission reader (mcma.portal.sinauto_mission_read) compares
+    # them, and it refuses when either is None.
+    mission_reference: Optional[MissionReference] = None
+    claim_reference: Optional[ClaimReference] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.registration, RegistrationPlate):
             raise TypeError("ExpectedIdentity requires a RegistrationPlate")
+        if self.mission_reference is not None and not isinstance(self.mission_reference, MissionReference):
+            raise TypeError("ExpectedIdentity.mission_reference must be a MissionReference")
+        if self.claim_reference is not None and not isinstance(self.claim_reference, ClaimReference):
+            raise TypeError("ExpectedIdentity.claim_reference must be a ClaimReference")
         if self.insurer_reference is not None and not isinstance(
             self.insurer_reference, InsurerReference
         ):

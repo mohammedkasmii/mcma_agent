@@ -35,7 +35,9 @@ from mcma.domain.rubriques import (
     resolve_explicit_rubrique,
 )
 from mcma.domain.enums import FormFieldSelector, RepairWorkflow
-from mcma.domain.values import FormFieldIntent, IdSinistre, InsurerReference, RegistrationPlate, RubriqueId
+from mcma.domain.values import (
+    ClaimReference, FormFieldIntent, IdSinistre, InsurerReference, MissionReference, RegistrationPlate, RubriqueId,
+)
 
 # ---------------------------------------------------------------------------
 # Non-table header fields (correction batch, section J) -- evidence matrix
@@ -75,7 +77,7 @@ from mcma.domain.values import FormFieldIntent, IdSinistre, InsurerReference, Re
 
 _VALID_RESPONSIBILITY_RATES = frozenset({"0", "50", "100"})
 
-BUILDER_VERSION = "inc05-3"
+BUILDER_VERSION = "inc05-4"
 
 _CENT = Decimal("0.01")
 
@@ -93,10 +95,19 @@ class ExpectedIdentity:
     registration: RegistrationPlate
     insurer_reference: Optional[InsurerReference] = None
     id_sinistre: Optional[IdSinistre] = None
+    # From the extracted report (see _report_reference). None means the
+    # report did not settle the value -- absent or conflicting -- and the
+    # SinAuto identity gate fails closed on it.
+    mission_reference: Optional[MissionReference] = None
+    claim_reference: Optional[ClaimReference] = None
 
     def __post_init__(self):
         if not isinstance(self.registration, RegistrationPlate):
             raise TypeError("ExpectedIdentity requires a RegistrationPlate")
+        if self.mission_reference is not None and not isinstance(self.mission_reference, MissionReference):
+            raise TypeError("mission_reference must be a MissionReference")
+        if self.claim_reference is not None and not isinstance(self.claim_reference, ClaimReference):
+            raise TypeError("claim_reference must be a ClaimReference")
         if self.insurer_reference is not None and not isinstance(
             self.insurer_reference, InsurerReference
         ):
@@ -201,6 +212,25 @@ def _canonical_json(canonical) -> str:
 
 def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _report_reference(typed_input, field_name: str, value_type):
+    """The one value every extracted report agrees on for `field_name`.
+
+    A report that leaves the field blank casts no vote. Two reports that
+    disagree (after surrounding spaces are dropped) leave it unresolved,
+    exactly like a report set that never states it: the identity gate
+    then refuses, rather than this builder picking one."""
+    observations = getattr(typed_input, "observations_expert", None)
+    extractions = getattr(observations, "rapport_extractions", None) or ()
+    values = set()
+    for extraction in extractions:
+        raw = getattr(extraction, field_name, None)
+        if isinstance(raw, str) and raw.strip():
+            values.add(raw.strip())
+    if len(values) != 1:
+        return None
+    return value_type(values.pop())
 
 
 def compute_input_hash(typed_input) -> str:
@@ -547,6 +577,8 @@ def _build_plan_core(typed_input, expected_workflow: RepairWorkflow) -> Proposed
         registration=RegistrationPlate(str(plate_raw)),
         insurer_reference=InsurerReference(str(reference)) if reference else None,
         id_sinistre=IdSinistre(str(id_sin)) if id_sin else None,
+        mission_reference=_report_reference(typed_input, "numero_dossier", MissionReference),
+        claim_reference=_report_reference(typed_input, "numero_sinistre", ClaimReference),
     )
 
     chiffrage = _select_chiffrage(typed_input.chiffrages)

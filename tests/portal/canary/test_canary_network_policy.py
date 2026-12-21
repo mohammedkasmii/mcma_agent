@@ -15,6 +15,7 @@ from mcma.portal.canary_network import (
     normalize_evidence_path,
 )
 from mcma.portal.contracts import RouteContract
+from mcma.portal.mode_normal_canary import canary_search_contracts
 from mcma.portal.sinauto_contracts import DEFAULT_SINAUTO_HOST, identity_read_contracts
 
 HOST = DEFAULT_SINAUTO_HOST
@@ -34,7 +35,7 @@ class Clock:
 
 
 def _policy(clock=None):
-    return ModeNormalCanaryNetworkPolicy(identity_read_contracts(HOST), clock=clock or Clock())
+    return ModeNormalCanaryNetworkPolicy(canary_search_contracts(HOST), clock=clock or Clock())
 
 
 def _mission_contract():
@@ -182,7 +183,7 @@ def test_row_window_enforces_its_request_cap():
 
 def test_row_window_expires():
     clock = Clock()
-    policy = ModeNormalCanaryNetworkPolicy(identity_read_contracts(HOST), clock=clock, max_window_seconds=5)
+    policy = ModeNormalCanaryNetworkPolicy(canary_search_contracts(HOST), clock=clock, max_window_seconds=5)
     policy.authorize_exact_mission_route(_mission_contract(), expected_route=MISSION)
     policy.open_row_window(0)
     clock.now += 6

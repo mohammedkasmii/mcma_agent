@@ -75,11 +75,11 @@ def test_app_uses_pilot_write_contracts_only_at_an_explicit_loopback_host_for_ex
     assert ipaddress.ip_address(hostname).is_loopback
 
 
-def test_dry_run_identity_check_wires_dynamic_mission_authorization():
+def test_dry_run_identity_check_wires_the_sinauto_mission_reader():
     import inspect
 
     from mcma.portal.workstation_sessions import perform_dry_run_identity_check
 
     assert app_module.perform_dry_run_identity_check is perform_dry_run_identity_check
     source = inspect.getsource(perform_dry_run_identity_check)
-    assert "dynamic_mission_authorization=True" in source
+    assert "read_mission_identity(" in source
