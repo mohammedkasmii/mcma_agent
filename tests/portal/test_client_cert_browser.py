@@ -185,9 +185,10 @@ def test_launch_browser_without_a_certificate_keeps_its_previous_signature_and_b
     assert parameters["client_certificate"].kind is inspect.Parameter.KEYWORD_ONLY
 
 
-def test_only_the_central_notification_service_passes_a_certificate():
-    """No workstation, login, dry-run or execute path references the
-    certificate-bearing launch."""
+def test_only_central_compositions_pass_certificate_arguments_directly():
+    """Central supplies a certificate directly; workstation operations use
+    a task-local scope owned by their composition root. Generic callers
+    continue to pass no certificate argument."""
     repo = Path(__file__).resolve().parents[2]
     users = sorted(
         str(path.relative_to(repo)).replace("\\", "/")
@@ -195,6 +196,16 @@ def test_only_the_central_notification_service_passes_a_certificate():
         if "client_certificate=" in path.read_text(encoding="utf-8")
     )
     assert users == ["mcma/app/central_server.py", "mcma/notifications/service.py"]
+
+
+def test_certificate_scope_is_owned_only_by_the_runner_composition():
+    repo = Path(__file__).resolve().parents[2]
+    users = sorted(
+        str(path.relative_to(repo)).replace("\\", "/")
+        for path in (repo / "mcma").rglob("*.py")
+        if "with client_certificate_scope(" in path.read_text(encoding="utf-8")
+    )
+    assert users == ["mcma/app/workstation_runner/app.py"]
 
 
 # ------------------------- real Chromium, loopback ------------------------- #

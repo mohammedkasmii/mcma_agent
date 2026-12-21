@@ -34,6 +34,7 @@ import sys
 import mcma.app.workstation_runner
 import mcma.app.workstation_runner.config
 import mcma.app.workstation_runner.identity
+import mcma.app.workstation_runner.client_certificate
 import mcma.app.workstation_runner.http_client
 import mcma.app.workstation_runner.heartbeat
 import mcma.app.workstation_runner.controller

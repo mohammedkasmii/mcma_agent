@@ -21,6 +21,7 @@ from typing import Callable
 from mcma.app.workstation_runner.browser_gate import BrowserOperationGate
 from mcma.app.workstation_runner.browser_worker import BrowserSessionWorker
 from mcma.app.workstation_runner.config import ConfigError, RunnerConfig, build_config
+from mcma.app.workstation_runner.client_certificate import load_workstation_client_certificate
 from mcma.app.workstation_runner.controller import RunnerController
 from mcma.app.workstation_runner.dry_run_executor import run_dry_run_check
 from mcma.app.workstation_runner.execute_executor import run_execute_check
@@ -39,9 +40,11 @@ from mcma.app.workstation_runner.session_store import (
 )
 from mcma.app.workstation_runner.sessions import VerificationScheduler, WorkstationSessionManager
 from mcma.core.mutex import MutexAcquisitionError, create_single_instance_mutex
+from mcma.core.client_certificate import ClientCertificateError
 from mcma.app.workstation_runner.protocol import EXECUTION_PROFILE_MODE_NORMAL_GOLDEN_CANARY
 from mcma.planning.canary import mode_normal_canary_refusal
 from mcma.planning.registry import default_registry
+from mcma.portal.browser import client_certificate_scope
 from mcma.portal.capabilities import SearchIdentifiers
 from mcma.portal.identity import ExpectedIdentity as PortalExpectedIdentity
 from mcma.portal.pilot_contracts import DEFAULT_PILOT_HOST, pilot_allowed_host
@@ -286,9 +289,34 @@ def run(config: RunnerConfig | None = None) -> int:
         mutex.release()
 
 
+def _with_client_certificate(operation, certificate):
+    """Bind local TLS material only around this operation, never globally."""
+    if certificate is None:
+        return operation
+
+    async def bound(*args, **kwargs):
+        with client_certificate_scope(certificate):
+            return await operation(*args, **kwargs)
+
+    return bound
+
+
 def _run_with_mutex_held(config: RunnerConfig | None) -> int:
     logger = configure_logging(_local_app_data_dir() / "logs")
     log_event(logger, "startup")
+
+    try:
+        certificate = load_workstation_client_certificate()
+    except ClientCertificateError:
+        log_event(logger, "sinauto_client_certificate_unavailable")
+        _show_message_box(
+            _APP_TITLE,
+            "Le certificat client SinAuto est invalide, expiré ou inaccessible. "
+            "Réinstallez-le avec la commande de configuration du poste.",
+        )
+        return 1
+    if certificate is not None:
+        log_event(logger, "sinauto_client_certificate_loaded", expires=certificate.not_after.date().isoformat())
 
     resolved_config = config or build_default_config_from_env() or RunnerConfig(
         server_origin="", ca_cert_path=None, workstation_label="",
@@ -524,7 +552,8 @@ def _run_with_mutex_held(config: RunnerConfig | None) -> int:
 
     browser_worker = BrowserSessionWorker(
         session_manager=session_manager, session_store=session_store,
-        perform_manual_login=perform_manual_login, verify_saved_session=verify_saved_session,
+        perform_manual_login=_with_client_certificate(perform_manual_login, certificate),
+        verify_saved_session=_with_client_certificate(verify_saved_session, certificate),
         on_update=on_worker_update, gate=browser_gate,
     )
 
@@ -537,7 +566,8 @@ def _run_with_mutex_held(config: RunnerConfig | None) -> int:
 
     def job_lifecycle_factory(client):
         return JobPollingLifecycle(
-            client, _run_dry_run_check, run_execute_check=_run_execute_check,
+            client, _with_client_certificate(_run_dry_run_check, certificate),
+            run_execute_check=_with_client_certificate(_run_execute_check, certificate),
             is_ready=controller._job_worker_is_ready, on_event=controller._handle_job_event,
             gate=browser_gate,
         )
@@ -548,7 +578,7 @@ def _run_with_mutex_held(config: RunnerConfig | None) -> int:
         # the captured state is uploaded once and discarded -- it never
         # reaches session_store, which is not even a parameter here.
         return NotificationOnboardingLifecycle(
-            client, perform_notification_login,
+            client, _with_client_certificate(perform_notification_login, certificate),
             gate=browser_gate, is_ready=controller._onboarding_is_ready,
             on_event=controller._handle_onboarding_event,
         )

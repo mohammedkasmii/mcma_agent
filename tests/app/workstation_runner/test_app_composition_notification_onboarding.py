@@ -39,7 +39,7 @@ def test_one_shared_gate_is_given_to_every_browser_owner():
 
 def test_onboarding_lifecycle_gets_the_notification_login_and_never_the_session_store():
     (call,) = _calls("NotificationOnboardingLifecycle")
-    assert ast.unparse(call.args[1]) == "perform_notification_login"
+    assert ast.unparse(call.args[1]) == "_with_client_certificate(perform_notification_login, certificate)"
     assert "session_store" not in ast.unparse(call)
 
 

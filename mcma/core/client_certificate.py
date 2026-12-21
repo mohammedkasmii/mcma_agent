@@ -1,18 +1,18 @@
 """
-mcma.core.client_certificate -- the SinAuto TLS client certificate (mTLS)
-used by the CENTRAL server's headless notification browser.
+mcma.core.client_certificate -- validation of SinAuto TLS client certificates
+used by central notifications and authorized Windows workstation browsers.
 
 SinAuto requests a client certificate during the TLS handshake and rejects
 connections that do not present one, before any HTTP, login or session
-handling happens. The central server therefore holds one PKCS#12 bundle
+handling happens. The central server holds one PKCS#12 bundle
 (private key + certificate) and a SEPARATE file holding its passphrase.
 Configuration names the two PATHS; the secrets themselves never appear in
 settings, environment values, command lines, logs, exceptions or health
 output.
 
 Only mcma.app.central_server calls load_sinauto_client_certificate(). The
-Windows workstation runner and every local composition never read these
-settings and never hold a certificate.
+Windows runner separately enrolls a per-user DPAPI-encrypted bundle and
+reuses validate_pkcs12(); it never reads the central server's secret files.
 
 Everything here FAILS CLOSED with a fixed sentence (ClientCertificateError)
 that never contains the passphrase, the key or the bundle bytes:

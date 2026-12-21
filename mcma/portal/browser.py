@@ -31,11 +31,36 @@ browser here can reach nothing on its own.
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from mcma.core.client_certificate import SinautoClientCertificate
+
+
+_scoped_certificate: ContextVar[Optional["SinautoClientCertificate"]] = ContextVar(
+    "mcma_portal_client_certificate", default=None,
+)
+
+
+@contextmanager
+def client_certificate_scope(certificate: "SinautoClientCertificate"):
+    """Bind the runner's certificate to ONE async operation and its tasks.
+
+    ContextVar isolation keeps worker threads/concurrent operations separate;
+    the token is restored on success, error and cancellation. This transports
+    TLS configuration only: every caller still installs its existing guards.
+    """
+    from mcma.core.client_certificate import ClientCertificateError, SINAUTO_ORIGIN
+
+    if certificate.origin != SINAUTO_ORIGIN:
+        raise ClientCertificateError("the workstation client certificate origin is not SinAuto")
+    token = _scoped_certificate.set(certificate)
+    try:
+        yield
+    finally:
+        _scoped_certificate.reset(token)
 
 # Context options a certificate-bearing browser never lets a caller set:
 # the certificate itself is fixed by the composition root, a proxy would
@@ -48,7 +73,8 @@ _REFUSED_CONTEXT_OPTIONS = ("client_certificates", "proxy")
 class ClientCertificateBrowser:
     """Wraps a Playwright Browser so that EVERY context it opens carries
     the SinAuto client certificate for exactly one origin, with HTTPS
-    verification on. Used only by the central notification service.
+    verification on. Used by the central notification service and by
+    explicitly bound Windows workstation operations.
 
     Pages must be opened through new_context() (where the portal guard is
     installed too); Browser.new_page() would create an implicit context
@@ -123,21 +149,30 @@ async def launch_browser(
     Must be entered on the same event loop the runner will use: Playwright's
     async API is bound to the loop it was started on.
 
-    `client_certificate` is passed ONLY by the central server's
-    notification service. When given, the yielded object is a
+    The central notification service supplies `client_certificate` directly.
+    Workstation operations bind their local certificate through
+    client_certificate_scope. When either supplies one, the yielded object is a
     ClientCertificateBrowser that has already passed its self-test; when
-    omitted (every workstation/local caller), behaviour is unchanged and the
+    omitted and no scope is bound, behaviour is unchanged and the
     plain Browser is yielded.
     """
+    certificate = client_certificate if client_certificate is not None else _scoped_certificate.get()
+    if certificate is not None:
+        import os
+        from mcma.core.client_certificate import ClientCertificateError, environment_problems
+
+        if environment_problems(os.environ):
+            raise ClientCertificateError("unsafe environment for a client-certificate browser")
+
     from playwright.async_api import async_playwright
 
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch(headless=headless)
         try:
-            if client_certificate is None:
+            if certificate is None:
                 yield browser
             else:
-                guarded = ClientCertificateBrowser(browser, client_certificate)
+                guarded = ClientCertificateBrowser(browser, certificate)
                 await guarded.self_test()
                 yield guarded
         finally:
