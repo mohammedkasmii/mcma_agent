@@ -63,6 +63,13 @@ INDEX = f"{BASE}/gestionExpert/index"
 ROWS = f"{BASE}/gestionExpert/listeRapportDefDet"
 SAVE = f"{BASE}/gestionExpert/fixtureSaveRow"  # a fixture path; the canary never names it
 SCRIPT = "/SinAuto_MCMA/js/gestionExpert.js"
+# What the real search landing page loads and sends on its own (seen live:
+# the canary stopped in SEARCH on these). Served inert, the browser must
+# never request any of them.
+SEARCH_PAGE_SCRIPT = "/SinAuto_MCMA/js/frontExpert.js"
+SEARCH_PAGE_IMAGE = "/SinAuto_MCMA/images/logo.png"
+BACKGROUND = (SEARCH, f"{BASE}/FrontExpert/listeMissionExpert", f"{BASE}/notification/alerte",
+              f"{BASE}/ged/listeDocuments", "/SinAuto_MCMA/images/alerte.png")
 ID_SINISTRE, ID_MISSION = "4810275", "5193346"
 OPEN = f"{BASE}/gestionExpert/getSinistre/idSinistre/{ID_SINISTRE}/idMission/{ID_MISSION}/rubrique/gestionExpert-index"
 FORM = f"{BASE}/gestionExpert/getMission/idMission/{ID_MISSION}"
@@ -156,6 +163,28 @@ PAGE_JS = r"""
 """
 
 
+# The landing page as the portal serves it: its own script and inline code
+# load the mission lists, poll notifications and GED, and load images.
+SEARCH_PAGE_HTML = f"""<!doctype html><html><head>
+<script src="{SEARCH_PAGE_SCRIPT}"></script>
+<script>
+(function () {{
+  function post(url, body) {{
+    var x = new XMLHttpRequest(); x.open('POST', url, true);
+    x.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+    x.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');
+    x.send(body);
+  }}
+  post('{SEARCH}', 'sEcho=1&iDisplayStart=0&iDisplayLength=10&ReferenceCie=&TypeMission=&Modereparation=&Matricule=');
+  post('{BASE}/FrontExpert/listeMissionExpert', 'sEcho=1&iDisplayStart=0');
+  fetch('{BASE}/notification/alerte', {{headers: {{'X-Requested-With': 'XMLHttpRequest'}}}});
+  post('{BASE}/ged/listeDocuments', 'sEcho=1');
+  new Image().src = '/SinAuto_MCMA/images/alerte.png';
+}})();
+</script></head>
+<body><img src="{SEARCH_PAGE_IMAGE}"><table id="listeMissions"></table></body></html>"""
+
+
 def _fragment(values: dict) -> str:
     v = {k: html.escape(str(x), quote=True) for k, x in values.items()}
     return (
@@ -225,6 +254,7 @@ class _Portal(_Server):
         self.saved: list = []
         self.store_override: dict = {}
         self.overrides: dict = {}
+        self.search_bodies: list = []
         self._next = 900
 
     def writes(self) -> list:
@@ -236,8 +266,11 @@ class _Portal(_Server):
         if (method, path) in self.overrides:
             return self.overrides[(method, path)]
         if (method, path) == ("GET", SEARCH_PAGE):
-            return 200, html_ct, "<html><body>FrontExpert</body></html>"
+            return 200, html_ct, SEARCH_PAGE_HTML
+        if (method, path) == ("GET", SEARCH_PAGE_SCRIPT):
+            return 200, {"Content-Type": "application/javascript"}, "window.frontExpertLoaded = true;"
         if (method, path) == ("POST", SEARCH):
+            self.search_bodies.append((body, headers.get("X-Requested-With")))
             fields = dict(parse_qsl(body, keep_blank_values=True))
             if not xrw or set(fields) != {"ReferenceCie", "TypeMission", "Modereparation", "Matricule"}:
                 return 400, {}, "bad search"
@@ -360,6 +393,28 @@ def test_the_complete_fill_reaches_review_with_every_row_saved_exactly():
     window = [r for r in evidence["records"] if r["reason"] == "ROW_WINDOW"]
     assert [r["row_index"] for r in window] == [0, 1, 2, 3]
     assert all(r["path"] == SAVE and r["status"] == 200 for r in window)
+
+
+def test_the_search_landing_page_is_inert_and_only_the_exact_search_runs():
+    """Regression for the live stop in SEARCH: the landing page's own
+    script, images, mission lists, notification and GED requests never
+    leave the browser; the agent's four-field search is sent exactly once
+    and the fill still reaches review."""
+    with _Portal() as portal:
+        outcome, evidence, requested = _canary(portal)
+    assert outcome == "READY_FOR_HUMAN_REVIEW", _why(evidence, portal)
+    assert requested == [False]
+    assert portal.search_bodies == [
+        ("ReferenceCie=&TypeMission=&Modereparation=&Matricule=11111", "XMLHttpRequest"),
+    ]
+    received = _paths(portal)
+    assert received.count(("POST", SEARCH)) == 1
+    for path in (SEARCH_PAGE_SCRIPT, SEARCH_PAGE_IMAGE, *BACKGROUND[1:]):
+        assert not [entry for entry in received if entry[1] == path], path
+    assert not [r for r in evidence["records"] if r["phase"] == "SEARCH" and r["decision"] != "ALLOW"]
+    # ...while the verified mission index ran its real scripts.
+    assert ("GET", SCRIPT) in received and ("POST", FORM) in received and ("POST", ROWS) in received
+    assert len(portal.writes()) == 4
 
 
 def _ambiguous(portal):

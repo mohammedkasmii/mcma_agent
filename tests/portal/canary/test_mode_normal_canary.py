@@ -32,7 +32,7 @@ from mcma.portal.mode_normal_canary import (
     saved_totals_refusal,
 )
 from mcma.portal.mode_normal_live import ID_RUBRIQUE_SELECTOR, MONTANT_HT_SELECTOR, TAXE_SELECTOR, ModeNormalLiveDriver
-from mcma.portal.sinauto_mission_read import SavedRow, parse_saved_rows
+from mcma.portal.sinauto_mission_read import INERT_SEARCH_HTML, SavedRow, parse_saved_rows
 from mcma.portal.writer import PortalRowIntent, WriterPlanData, require_mcma_writer_account
 
 PLAN_ROWS = [("3", "5000.00", "0"), ("7", "1200.00", "240.00"), ("12", "600.00", "120.00"), ("16", "840.00", "0")]
@@ -176,6 +176,15 @@ def test_redacted_8000_scenario_reaches_ready_for_human_review():
     assert [r["row_index"] for r in window] == [0, 1, 2, 3]
     assert all(r["decision"] == "ALLOW" and r["path"] == replay.SAVE and r["status"] == 200 for r in window)
     _assert_guarded(harness)
+
+
+def test_the_search_landing_page_reaches_the_browser_inert_and_the_index_does_not():
+    harness = replay.Harness()
+    _run(harness)
+    served = {r.request.url: r.fulfilled for r in harness.context.routes if r.outcome == "fulfill"}
+    assert served[replay.ORIGIN + replay.SEARCH_PAGE] == (200, {"content-type": "text/html; charset=utf-8"},
+                                                          INERT_SEARCH_HTML)
+    assert served[replay.ORIGIN + replay.INDEX][2] != INERT_SEARCH_HTML  # the real page, scripts and all
 
 
 def test_golden_row_sequence_is_used_exactly_and_zero_tax_is_not_typed():

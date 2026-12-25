@@ -48,6 +48,12 @@ A **separate production adapter**, not a relaxation of the generic writer.
   - The guard is the DRY_RUN reader's: every admitted request is fetched by the
     guard with `max_redirects=0`, never continued, so no redirect hop is ever
     followed unchecked.
+  - The search landing page is fetched but given to the browser as an inert
+    placeholder: its own scripts, images and background requests (mission
+    lists, notifications, GED) never run, so the agent's exact four-field
+    search is the only search sent. The verified mission index is the real
+    page, with its scripts. (First live run: the real landing page's
+    background requests stopped the canary in SEARCH, before any write.)
   - Final endpoints and charge-split paths are denied at every moment.
   - Before writing, only the DRY_RUN lookup steps, the mission page's own reads
     for the one authorized mission (the empty-body `getMission` form load and

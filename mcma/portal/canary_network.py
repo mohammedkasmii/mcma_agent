@@ -32,9 +32,12 @@ mutation, IDENTITY_FAILED):
                endpoints and charge-split paths denied at every moment; no
                websocket, no sub-frame request, no popup, no other host.
   SEARCH       the lookup steps above, each exact and single-use, plus
-               same-host static GETs (script/stylesheet/image/font). Once
-               the verified index document is admitted, also the mission
-               page's own reads (below).
+               same-host static GETs (script/stylesheet/image/font). The
+               search landing page is fetched but rendered inert, so its
+               own scripts and background requests never run; the
+               verified index document is the real page, with its scripts.
+               Once it is admitted, also the mission page's own reads
+               (below).
   MISSION      the mission page's own reads for the ONE authorized
                candidate -- the empty-body getMission form load and
                listeRapportDefDet with IdMission equal to that candidate --
@@ -369,9 +372,9 @@ class ModeNormalCanaryNetworkPolicy:
         """Never raises. Every denial is recorded; every denial outside
         REVIEW/ABORTED is also a violation."""
         try:
-            allowed, reason, path, redirect_to = self._evaluate(facts)
+            allowed, reason, path, lookup = self._evaluate(facts)
         except Exception:
-            allowed, reason, path, redirect_to = False, "POLICY_ERROR", "", None
+            allowed, reason, path, lookup = False, "POLICY_ERROR", "", None
         names = body_field_names(facts.content_type, facts.post_data) if facts.post_data else ()
         method = facts.method.upper() if _METHOD_RE.match((facts.method or "").upper()) else "{v}"
         resource_type = facts.resource_type if _SAFE_SEGMENT.match(facts.resource_type or "") else "{v}"
@@ -385,9 +388,13 @@ class ModeNormalCanaryNetworkPolicy:
         if not allowed and self._phase not in (CanaryPhase.REVIEW, CanaryPhase.ABORTED):
             self._violations.append(reason)
         self._last_record = record
-        return PolicyDecision(allowed, redirect_to if allowed else None, record)
+        if not (allowed and isinstance(lookup, PolicyDecision)):
+            lookup = PolicyDecision(False)
+        return PolicyDecision(allowed, lookup.redirect_to, record, inert=lookup.inert)
 
     def _evaluate(self, facts: RequestFacts) -> tuple:
+        """(allowed, reason, path, lookup decision or None). Only a lookup
+        step carries a redirect to verify or an inert search page."""
         try:
             parsed = urlsplit(facts.url)
             port = parsed.port
@@ -444,7 +451,7 @@ class ModeNormalCanaryNetworkPolicy:
         if self._phase is CanaryPhase.SEARCH:
             decision = self._lookup.decide(facts)
             if decision.allow:
-                return True, "LOOKUP_STEP", path, decision.redirect_to
+                return True, "LOOKUP_STEP", path, decision
             if facts.is_navigation or facts.resource_type == "document":
                 return False, "UNEXPECTED_NAVIGATION", path, None
             return False, "UNEXPECTED_REQUEST", path, None

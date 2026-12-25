@@ -14,6 +14,10 @@ gate.
 The flow, each step exact and single-use:
 
   1. GET  /SinAuto_MCMA/expertise/frontexpert                   (document)
+       fetched by the guard but given to the browser as an inert
+       placeholder (INERT_SEARCH_HTML): the real page's scripts, images
+       and background requests (mission lists, notifications, GED) never
+       run, so the exact search below is the only search sent.
   2. POST /SinAuto_MCMA/expertise/FrontExpert/listeMissions     (XHR)
        ReferenceCie, TypeMission, Modereparation blank; Matricule = the
        plate's serial number. The body is JSON under `aaData` although
@@ -338,6 +342,10 @@ class _Step:
     contract: RouteContract
     kind: str  # "document" or "xhr"
     redirect_to: Optional[str] = None
+    # Serve the answer as INERT_SEARCH_HTML: the real page never reaches
+    # the browser, so none of its scripts, images or background requests
+    # run. Only the agent's own exact steps follow.
+    inert: bool = False
     used: bool = False
 
 
@@ -360,6 +368,9 @@ class PolicyDecision:
     # Opaque to the route handler: handed back to the policy's optional
     # note_status(token, status) once the admitted request was answered.
     token: object = None
+    # The admitted document is fetched (the server sees the visit) but the
+    # browser is given INERT_SEARCH_HTML instead of the page.
+    inert: bool = False
 
 
 class SinAutoMissionReadPolicy:
@@ -380,7 +391,7 @@ class SinAutoMissionReadPolicy:
         self._host = sinauto_allowed_host(host)
         page, search = _split_search_contracts(search_contracts, self._host)
         self._steps = {
-            ReadPhase.SEARCH_PAGE: _Step(page, "document"),
+            ReadPhase.SEARCH_PAGE: _Step(page, "document", inert=True),
             ReadPhase.SEARCH: _Step(search, "xhr"),
         }
         self._phase = ReadPhase.SEARCH_PAGE
@@ -469,7 +480,7 @@ class SinAutoMissionReadPolicy:
             and self._shape_matches(step, facts)
         ):
             step.used = True
-            return PolicyDecision(True, step.redirect_to)
+            return PolicyDecision(True, step.redirect_to, inert=step.inert)
         if facts.resource_type in STATIC_RESOURCE_TYPES and facts.method == "GET":
             return PolicyDecision(False)
         self._violations.append(f"UNEXPECTED_{facts.resource_type.upper() or 'REQUEST'}")
@@ -514,6 +525,13 @@ _DENY = "blockedbyclient"
 # What the browser is given for the mission-open navigation once its 302 is
 # verified: an inert placeholder, so the redirect itself is never followed.
 OPEN_LANDING_HTML = '<!doctype html><meta charset="utf-8"><title>SinAuto</title>'
+
+# What the browser is given for the search landing page: the real page is
+# fetched (the portal sees the visit and sets its cookies through the
+# context) but never rendered, so its scripts, images and background
+# requests (mission lists, notifications, GED) never run. The page exists
+# only as the same-origin document the exact four-field search is sent from.
+INERT_SEARCH_HTML = '<!doctype html><meta charset="utf-8"><title>SinAuto</title>'
 
 
 def _header(headers: object, name: str) -> Optional[str]:
@@ -592,6 +610,11 @@ def make_route_handler(policy, origin: str, *, main_frame=None):
             if 300 <= status < 400:
                 policy.record_violation("UNEXPECTED_REDIRECT")
                 await _abort(route)
+                return
+            if decision.inert:
+                # Same status (a refused visit still fails the step); never
+                # the page itself.
+                await route.fulfill(status=status, content_type="text/html; charset=utf-8", body=INERT_SEARCH_HTML)
                 return
             await route.fulfill(response=response)
         except Exception:

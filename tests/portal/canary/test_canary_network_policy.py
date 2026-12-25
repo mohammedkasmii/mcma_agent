@@ -164,6 +164,38 @@ def test_lookup_admits_each_captured_step_once_plus_static():
     assert policy.violations == ("UNEXPECTED_NAVIGATION",)
 
 
+def test_only_the_search_landing_page_is_served_inert():
+    """The search page is fetched but never rendered (no page script or
+    background request of its own); the open keeps its redirect check and
+    the verified index is the real page."""
+    policy = _policy()
+    page = policy.decide(_doc(SEARCH_PAGE))
+    assert page.allow and page.inert and page.redirect_to is None
+    policy.begin_search()
+    search = policy.decide(_search_post())
+    assert search.allow and not search.inert
+    policy.authorize_candidate(_candidate())
+    opened = policy.decide(_doc(OPEN))
+    assert opened.allow and not opened.inert and opened.redirect_to == INDEX
+    policy.redirect_verified = True
+    policy.begin_index()
+    index = policy.decide(_doc(INDEX))
+    assert index.allow and not index.inert
+    assert not policy.decide(_static("/SinAuto_MCMA/js/app.js")).inert
+    assert not policy.decide(_form_load()).inert
+
+
+def test_background_requests_of_the_search_page_stay_violations():
+    """Rendering the page inert is what keeps them from being sent; the
+    guard still refuses each one if it ever were."""
+    for path in (SEARCH_POST, "/SinAuto_MCMA/expertise/FrontExpert/listeMissionExpert",
+                 "/SinAuto_MCMA/expertise/notification/alerte", "/SinAuto_MCMA/expertise/ged/liste"):
+        policy = _policy()
+        policy.decide(_doc(SEARCH_PAGE))
+        assert not policy.decide(_xhr(path, body="sEcho=1&iDisplayStart=0", rtype="xhr")).allow
+        assert policy.violations == ("UNEXPECTED_REQUEST",)
+
+
 def test_lookup_search_needs_its_phase_the_header_and_the_four_fields():
     policy = _policy()
     assert not policy.decide(_search_post()).allow  # before begin_search
