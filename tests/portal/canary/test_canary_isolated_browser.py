@@ -68,6 +68,11 @@ SCRIPT = "/SinAuto_MCMA/js/gestionExpert.js"
 # never request any of them.
 SEARCH_PAGE_SCRIPT = "/SinAuto_MCMA/js/frontExpert.js"
 SEARCH_PAGE_IMAGE = "/SinAuto_MCMA/images/logo.png"
+# What the live mission index sends on its own while it initializes, before
+# its getMission form load (seen live 2026-12-25). Always blocked; tolerated
+# (not fatal) only during that initialization.
+INDEX_BACKGROUND = (("POST", f"{BASE}/gestionExpert/listeMissionExpert"), ("GET", f"{BASE}/notification/ged"),
+                    ("GET", f"{BASE}/notification/alerte"))
 BACKGROUND = (SEARCH, f"{BASE}/FrontExpert/listeMissionExpert", f"{BASE}/notification/alerte",
               f"{BASE}/ged/listeDocuments", "/SinAuto_MCMA/images/alerte.png")
 ID_SINISTRE, ID_MISSION = "4810275", "5193346"
@@ -147,9 +152,30 @@ PAGE_JS = r"""
     document.getElementById('MontantTVA').value = tva.toFixed(2);
     document.getElementById('MontantTTC').value = (ht + tva).toFixed(2);
   };
+  function background(then) {
+    // The live index's own initialization requests, all settled (answered
+    // or blocked) before the form is loaded.
+    if (document.body.getAttribute('data-background') !== '1') { then(); return; }
+    var pending = 3;
+    function settled() { if (--pending === 0) then(); }
+    function send(method, url, body, useFetch) {
+      if (useFetch) {
+        fetch(url, {headers: {'X-Requested-With': 'XMLHttpRequest'}}).then(settled, settled);
+        return;
+      }
+      var x = new XMLHttpRequest(); x.open(method, url, true);
+      x.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+      if (body !== null) x.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');
+      x.onloadend = settled;
+      x.send(body);
+    }
+    send('POST', G + 'listeMissionExpert', 'sEcho=1&iDisplayStart=0', false);
+    send('GET', '/SinAuto_MCMA/expertise/notification/ged', null, false);
+    send('GET', '/SinAuto_MCMA/expertise/notification/alerte', null, true);
+  }
   document.addEventListener('DOMContentLoaded', function () {
     M = document.body.getAttribute('data-mission');
-    xhr('POST', G + 'getMission/idMission/' + encodeURIComponent(M), null, function (s, t) {
+    background(function () { xhr('POST', G + 'getMission/idMission/' + encodeURIComponent(M), null, function (s, t) {
       if (s !== 200) return;
       document.getElementById('mission').innerHTML = t;
       document.getElementById('VehRepareI').addEventListener('change', function () {
@@ -157,6 +183,7 @@ PAGE_JS = r"""
       });
       document.querySelector('a.btn-success').addEventListener('click', function (e) { e.preventDefault(); addRow(); });
       loadTable();
+    });
     });
   });
 })();
@@ -255,6 +282,7 @@ class _Portal(_Server):
         self.store_override: dict = {}
         self.overrides: dict = {}
         self.search_bodies: list = []
+        self.index_background = False
         self._next = 900
 
     def writes(self) -> list:
@@ -281,7 +309,8 @@ class _Portal(_Server):
             if f"SEL={ID_MISSION}" not in (headers.get("Cookie") or ""):
                 return 403, {}, "no selection"
             return 200, html_ct, (f'<!doctype html><html><head><script src="{SCRIPT}"></script></head>'
-                                  f'<body data-mission="{ID_MISSION}"><div id="mission"></div></body></html>')
+                                  f'<body data-mission="{ID_MISSION}" data-background='
+                                  f'"{1 if self.index_background else 0}"><div id="mission"></div></body></html>')
         if (method, path) == ("GET", SCRIPT):
             return 200, {"Content-Type": "application/javascript"}, PAGE_JS
         if (method, path) == ("POST", FORM):
@@ -415,6 +444,34 @@ def test_the_search_landing_page_is_inert_and_only_the_exact_search_runs():
     # ...while the verified mission index ran its real scripts.
     assert ("GET", SCRIPT) in received and ("POST", FORM) in received and ("POST", ROWS) in received
     assert len(portal.writes()) == 4
+
+
+def test_the_index_background_requests_never_reach_the_portal_and_the_fill_completes():
+    """Regression for the second live stop: the verified index sends
+    listeMissionExpert, notification/ged and notification/alerte before its
+    form load. All three are blocked; their denials are recorded, not
+    fatal; getMission completes, identity and workflow pass, and the fill
+    reaches review."""
+    with _Portal() as portal:
+        portal.index_background = True
+        outcome, evidence, requested = _canary(portal)
+    assert outcome == "READY_FOR_HUMAN_REVIEW", _why(evidence, portal)
+    assert requested == [False]
+    received = _paths(portal)
+    assert not set(INDEX_BACKGROUND) & set(received)  # zero of them reached the server
+    tolerated = [r for r in evidence["records"] if r["reason"] == "INDEX_INIT_BACKGROUND_DENIED"]
+    assert {(r["method"], r["path"]) for r in tolerated} == set(INDEX_BACKGROUND)
+    assert all(r["decision"] == "DENY" and r["phase"] == "SEARCH" for r in tolerated)
+    # the form load came after them and completed; nothing else was refused
+    first_form = next(r for r in evidence["records"] if r["reason"] == "MISSION_FORM_READ")
+    assert first_form["status"] == 200 and first_form["t_ms"] >= max(r["t_ms"] for r in tolerated)
+    assert not [r for r in evidence["records"]
+                if r["decision"] != "ALLOW" and r["reason"] != "INDEX_INIT_BACKGROUND_DENIED"]
+    assert ("POST", FORM) in received
+    assert len(portal.writes()) == 4
+    assert [(r["IdRubrique"], Decimal(r["MontantHT"]), Decimal(r["Taxe"])) for r in portal.saved] == [
+        (r, Decimal(h), Decimal(t)) for r, h, t in PLAN
+    ]
 
 
 def _ambiguous(portal):

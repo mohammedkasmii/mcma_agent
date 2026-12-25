@@ -54,6 +54,18 @@ A **separate production adapter**, not a relaxation of the generic writer.
     search is the only search sent. The verified mission index is the real
     page, with its scripts. (First live run: the real landing page's
     background requests stopped the canary in SEARCH, before any write.)
+  - While the verified index initializes (index loaded, mission not yet
+    entered), exactly three of its own background requests are denied and
+    recorded but not fatal: `POST .../gestionExpert/listeMissionExpert`,
+    `GET .../notification/ged` and `GET .../notification/alerte`, as
+    non-navigation XHR/fetch only. They are never sent, in any phase, and are
+    fatal anywhere else (before the index, after the mission is entered,
+    inside a row window). Every other unexpected request stays fatal. (Second
+    live run: these three stopped the canary at the index, before any write.)
+  - The page's own `getMission` load must be admitted and answered 200
+    (otherwise `IDENTITY_FAILED` / `FORM_LOAD_NOT_OBSERVED`), and the form it
+    produced must pass the identity and Mode Normal workflow checks before any
+    fill.
   - Final endpoints and charge-split paths are denied at every moment.
   - Before writing, only the DRY_RUN lookup steps, the mission page's own reads
     for the one authorized mission (the empty-body `getMission` form load and

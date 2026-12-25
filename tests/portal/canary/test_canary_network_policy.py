@@ -196,6 +196,75 @@ def test_background_requests_of_the_search_page_stay_violations():
         assert policy.violations == ("UNEXPECTED_REQUEST",)
 
 
+_INDEX_BACKGROUND = [
+    ("POST", "/SinAuto_MCMA/expertise/gestionExpert/listeMissionExpert"),
+    ("GET", "/SinAuto_MCMA/expertise/notification/ged"),
+    ("GET", "/SinAuto_MCMA/expertise/notification/alerte"),
+]
+
+
+def _background(method, path, rtype="xhr"):
+    body = "sEcho=1" if method == "POST" else None
+    return _xhr(path, method, body=body, ctype=FORM_CT if body else None, rtype=rtype)
+
+
+@pytest.mark.parametrize("method,path", _INDEX_BACKGROUND)
+@pytest.mark.parametrize("rtype", ["xhr", "fetch"])
+def test_the_index_pages_known_background_requests_are_denied_without_violation_while_it_initializes(
+    method, path, rtype,
+):
+    policy = _at_index()
+    decision = policy.decide(_background(method, path, rtype))
+    assert not decision.allow
+    assert policy.last_record.reason == "INDEX_INIT_BACKGROUND_DENIED"
+    assert policy.violations == ()
+    assert policy.decide(_form_load()).allow
+    policy.enter_mission()  # a clean lookup: the tolerated denials are not violations
+
+
+@pytest.mark.parametrize("method,path", _INDEX_BACKGROUND)
+def test_the_index_pages_background_requests_are_fatal_everywhere_else(method, path):
+    # before the index (search page)
+    policy = _policy()
+    policy.decide(_doc(SEARCH_PAGE))
+    assert not policy.decide(_background(method, path)).allow
+    assert policy.violations == ("BLOCKED_BACKGROUND_REQUEST",)
+    # after the mission is entered
+    policy = _in_mission()
+    assert not policy.decide(_background(method, path)).allow
+    assert policy.violations == ("BLOCKED_BACKGROUND_REQUEST",)
+    # inside a row window: still blocked, never counted as a window request
+    policy = _in_mission()
+    policy.open_row_window(0)
+    assert not policy.decide(_background(method, path)).allow
+    assert policy.violations == ("BLOCKED_BACKGROUND_REQUEST",)
+
+
+@pytest.mark.parametrize("facts", [
+    _doc("/SinAuto_MCMA/expertise/notification/alerte"),  # a navigation
+    _static("/SinAuto_MCMA/expertise/notification/ged", "image"),  # another shape
+    _xhr("/SinAuto_MCMA/expertise/notification/alerte", "POST", body="a=1"),  # another method
+    _xhr("/SinAuto_MCMA/expertise/gestionExpert/listeMissionExpert", "GET", body=None, ctype=None),
+    _xhr("/SinAuto_MCMA/expertise/notification/count", "GET", body=None, ctype=None),  # another path
+    _xhr("/SinAuto_MCMA/expertise/notification/alerte", "GET", body=None, ctype=None, main=False),  # sub-frame
+])
+def test_only_the_exact_pairs_as_xhr_are_tolerated_during_index_initialization(facts):
+    policy = _at_index()
+    assert not policy.decide(facts).allow
+    assert policy.has_violation
+
+
+def test_form_read_completion_needs_an_admitted_200_answer():
+    policy = _at_index()
+    assert not policy.form_read_completed
+    decision = policy.decide(_form_load())
+    policy.note_status(decision.token, 500)
+    assert not policy.form_read_completed
+    decision = policy.decide(_form_load())
+    policy.note_status(decision.token, 200)
+    assert policy.form_read_completed
+
+
 def test_lookup_search_needs_its_phase_the_header_and_the_four_fields():
     policy = _policy()
     assert not policy.decide(_search_post()).allow  # before begin_search

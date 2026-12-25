@@ -202,6 +202,8 @@ class FakePage:
         self.workflow = {"normal": True, "pec": False}
         self.form_loads_by_script = True
         self.extra_index_xhr = False
+        # The live index's own background requests, sent before getMission.
+        self.index_background = False
         self.missing_calc: list = []
         self.totals_override: Optional[dict] = None
         self.ajouter_request = False
@@ -230,6 +232,12 @@ class FakePage:
 
     async def _index_scripts(self):
         """What the real index page's own script does after load."""
+        if self.index_background:
+            xrw = {"X-Requested-With": "XMLHttpRequest"}
+            await self.send(ORIGIN + "/SinAuto_MCMA/expertise/gestionExpert/listeMissionExpert", "POST",
+                            headers={**xrw, "content-type": "application/x-www-form-urlencoded"}, body="sEcho=1")
+            await self.send(ORIGIN + "/SinAuto_MCMA/expertise/notification/ged", "GET", headers=xrw)
+            await self.send(ORIGIN + "/SinAuto_MCMA/expertise/notification/alerte", "GET", "fetch", headers=xrw)
         if self.extra_index_xhr:
             await self.send(ORIGIN + "/SinAuto_MCMA/expertise/notification/count", "POST",
                             headers={"X-Requested-With": "XMLHttpRequest"}, body="a=1")

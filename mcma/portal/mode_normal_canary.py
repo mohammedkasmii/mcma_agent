@@ -618,7 +618,13 @@ async def _run_canary(
                 opened = await open_verified_mission(page, policy, origin, expected_identity)
                 run.candidate = opened.candidate
                 run.guard()
-                await run.confirm_identity(await run.await_live_form())
+                form = await run.await_live_form()
+                # The page's own getMission load must have been answered
+                # 200 -- the form checked below is that response, nothing
+                # else.
+                if not policy.form_read_completed:
+                    raise IdentityNotConfirmed("FORM_LOAD_NOT_OBSERVED")
+                await run.confirm_identity(form)
                 run.guard()
                 policy.enter_mission()
             except CanaryAbort:

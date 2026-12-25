@@ -38,6 +38,11 @@ mutation, IDENTITY_FAILED):
                verified index document is the real page, with its scripts.
                Once it is admitted, also the mission page's own reads
                (below).
+               While that index initializes (index admitted, mission not
+               yet entered), the three known background requests of
+               INDEX_INIT_BACKGROUND are denied and recorded but NOT fatal.
+               They are blocked (never sent) in every phase, and fatal in
+               every other phase or shape.
   MISSION      the mission page's own reads for the ONE authorized
                candidate -- the empty-body getMission form load and
                listeRapportDefDet with IdMission equal to that candidate --
@@ -96,6 +101,21 @@ MAX_EVIDENCE_RECORDS = 500
 STATIC_RESOURCE_TYPES = frozenset({"script", "stylesheet", "image", "font"})
 WINDOW_RESOURCE_TYPES = frozenset({"xhr", "fetch"})
 WINDOW_METHODS = frozenset({"GET", "POST"})
+
+# The verified mission index page's own background requests while it
+# initializes, seen live (2026-12-25) before its getMission form load. They
+# are ALWAYS blocked -- never sent, in any phase. Only while that index is
+# initializing (index admitted, mission not yet entered), and only as
+# non-navigation XHR/fetch, is their denial recorded without being fatal.
+# Anywhere else, in any other shape, they are violations like any other
+# unexpected request.
+INDEX_INIT_BACKGROUND = frozenset({
+    ("POST", "/SinAuto_MCMA/expertise/gestionExpert/listeMissionExpert"),
+    ("GET", "/SinAuto_MCMA/expertise/notification/ged"),
+    ("GET", "/SinAuto_MCMA/expertise/notification/alerte"),
+})
+INDEX_INIT_BACKGROUND_DENIED = "INDEX_INIT_BACKGROUND_DENIED"
+BLOCKED_BACKGROUND_REQUEST = "BLOCKED_BACKGROUND_REQUEST"
 
 # Charge-split fields are the portal's to compute (BUSINESS_RULES.md B.3).
 # Any request whose path names them is denied in every phase.
@@ -250,6 +270,7 @@ class ModeNormalCanaryNetworkPolicy:
         self._violations: list = []
         self._evidence: list = []
         self._last_record: Optional[EvidenceRecord] = None
+        self._form_read_completed = False
 
     # -- state -----------------------------------------------------------
 
@@ -272,6 +293,12 @@ class ModeNormalCanaryNetworkPolicy:
     @property
     def has_violation(self) -> bool:
         return bool(self._violations)
+
+    @property
+    def form_read_completed(self) -> bool:
+        """The mission page's own getMission load was admitted and the
+        portal answered it 200."""
+        return self._form_read_completed
 
     @property
     def candidate(self) -> Optional[SinAutoCandidate]:
@@ -385,7 +412,10 @@ class ModeNormalCanaryNetworkPolicy:
             body_field_names=names, body_fields_hash=_names_hash(names),
         )
         self._append(record)
-        if not allowed and self._phase not in (CanaryPhase.REVIEW, CanaryPhase.ABORTED):
+        if (
+            not allowed and self._phase not in (CanaryPhase.REVIEW, CanaryPhase.ABORTED)
+            and reason != INDEX_INIT_BACKGROUND_DENIED
+        ):
             self._violations.append(reason)
         self._last_record = record
         if not (allowed and isinstance(lookup, PolicyDecision)):
@@ -430,6 +460,15 @@ class ModeNormalCanaryNetworkPolicy:
         if not facts.is_main_frame:
             return False, "SUB_FRAME", path, None
         method = (facts.method or "").upper()
+
+        # The index page's known background requests: never sent.
+        if (method, path) in INDEX_INIT_BACKGROUND:
+            if (
+                self._phase is CanaryPhase.SEARCH and self._lookup.index_loaded
+                and not facts.is_navigation and facts.resource_type in WINDOW_RESOURCE_TYPES
+            ):
+                return False, INDEX_INIT_BACKGROUND_DENIED, path, None
+            return False, BLOCKED_BACKGROUND_REQUEST, path, None
 
         # Same-host static resources: allowed in every live phase.
         if (
@@ -533,6 +572,8 @@ class ModeNormalCanaryNetworkPolicy:
     def note_status(self, record: object, status: object) -> None:
         if isinstance(record, EvidenceRecord) and isinstance(status, int) and not isinstance(status, bool):
             record.status = status
+            if record.reason == "MISSION_FORM_READ" and record.decision == "ALLOW" and status == 200:
+                self._form_read_completed = True
 
 
 # --------------------------------------------------------------------- #

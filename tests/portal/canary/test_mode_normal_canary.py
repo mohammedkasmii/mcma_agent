@@ -238,7 +238,8 @@ def _ambiguous(page):
     (lambda page: page.portal.form.update({"id_sinistre": "4810999"}), "FORM_SINISTRE_MISMATCH"),
     (lambda page: page.portal.form.update({"reference_mission": "MCMTEST00999"}), "FORM_MISSION_REFERENCE_MISMATCH"),
     (lambda page: page.portal.form.update({"matricule": "22222-B-2"}), "FORM_PLATE_MISMATCH"),
-    (lambda page: setattr(page, "form_loads_by_script", False), "FORM_FIELD_MISSING_OR_DUPLICATED"),
+    (lambda page: setattr(page, "form_loads_by_script", False), "FORM_LOAD_NOT_OBSERVED"),
+    (lambda page: page.portal.form.pop("matricule"), "FORM_FIELD_MISSING_OR_DUPLICATED"),
 ])
 def test_a_wrong_or_ambiguous_mission_ends_identity_failed_with_zero_writes(configure, reason):
     harness = replay.Harness(configure)
@@ -283,6 +284,32 @@ def test_an_unexpected_redirect_in_the_lookup_is_refused_before_the_hop(step, re
     assert ("GET", "/SinAuto_MCMA/login") not in harness.portal.received
     assert harness.page.calls == [] and harness.portal.writes() == []
     _assert_guarded(harness)
+
+
+def test_the_index_pages_known_background_requests_are_blocked_but_not_fatal_during_its_initialization():
+    harness = replay.Harness(lambda page: setattr(page, "index_background", True))
+    outcome, _, evidence = _run(harness)
+    assert outcome == "READY_FOR_HUMAN_REVIEW"
+    background = {("POST", "/SinAuto_MCMA/expertise/gestionExpert/listeMissionExpert"),
+                  ("GET", "/SinAuto_MCMA/expertise/notification/ged"),
+                  ("GET", "/SinAuto_MCMA/expertise/notification/alerte")}
+    assert not background & set(harness.portal.received)  # none was sent
+    denied = [(r["method"], r["path"]) for r in evidence[-1]["records"] if r["reason"] == "INDEX_INIT_BACKGROUND_DENIED"]
+    assert set(denied) == background and all(
+        r["decision"] == "DENY" and r["phase"] == "SEARCH"
+        for r in evidence[-1]["records"] if r["reason"] == "INDEX_INIT_BACKGROUND_DENIED")
+    assert len(harness.portal.writes()) == 4
+
+
+def test_a_form_load_the_portal_refuses_ends_identity_failed_before_any_fill():
+    def configure(page):
+        page.portal.overrides[("POST", f"/SinAuto_MCMA/expertise/gestionExpert/getMission/idMission/{replay.ID_MISSION}")] = (
+            500, {"content-type": "text/html"}, "error")
+    harness = replay.Harness(configure)
+    outcome, _, evidence = _run(harness)
+    assert outcome == "IDENTITY_FAILED"
+    assert evidence[-1]["reason"] == "FORM_LOAD_NOT_OBSERVED"
+    assert harness.page.calls == [] and harness.portal.writes() == []
 
 
 def test_an_unreviewed_request_while_the_mission_page_loads_aborts_with_zero_writes():
