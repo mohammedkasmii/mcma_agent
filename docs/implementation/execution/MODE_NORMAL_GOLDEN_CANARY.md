@@ -24,17 +24,35 @@ A **separate production adapter**, not a relaxation of the generic writer.
   `_require_loopback_host`, `http://`-only URLs and frozen route contracts.
   Every non-canary EXECUTE still uses it with the loopback pilot contracts.
 - `mcma/portal/mode_normal_canary.py` is the canary adapter. It reuses, unchanged:
-  - the production `ReadCapability` search/open/identity path (the DRY_RUN one);
-  - `verify_identity`, `detect_observed_workflow` and `require_workflow_agreement`;
+  - the workstation DRY_RUN reader's mission lookup and identity check
+    (`mcma/portal/sinauto_mission_read.py`): `open_verified_mission()` (the
+    captured four-field search, exactly one candidate matching the full plate
+    and both report references, the two-ID open whose exact 302 is verified
+    and never followed, the index page), then `verify_form()` on the live page
+    once the page's own script has loaded the mission form;
+  - `detect_observed_workflow` and `require_workflow_agreement` (Mode Normal only);
   - the golden `ModeNormalLiveDriver` primitives from `9a2c57c`, in golden order
     (`#VehRepareI` → Ajouter → `#IdRubrique`/`#MontantHT`/`#Taxe` → column-7
     checkmark), with every primitive's result checked;
-  - the golden calculation functions and the rendered-table read-back.
+  - the golden calculation functions.
+- Saved rows are reconciled by `IdRubrique` from the mission's own
+  `listeRapportDefDet` read, never by a rendered label. Every saved row must be
+  a planned rubrique, present once, with exactly the planned HT, Taxe and
+  vétusté, and TTC = HT + Taxe. Rows saved before a save must be unchanged
+  after it. The final check also compares the saved HT, Taxe and TTC sums with
+  the plan, then the portal's own summary (twice).
 - `mcma/portal/canary_network.py` is the canary-only network policy:
-  - The host is pinned to `https://sinauto.mamda-mcma.ma`.
+  - The production entry point takes no host; it is pinned to
+    `https://sinauto.mamda-mcma.ma`. (The isolated browser test alone reaches
+    the run with an explicit loopback host.)
+  - The guard is the DRY_RUN reader's: every admitted request is fetched by the
+    guard with `max_redirects=0`, never continued, so no redirect hop is ever
+    followed unchecked.
   - Final endpoints and charge-split paths are denied at every moment.
-  - Before writing, only the exact search and mission documents plus same-host
-    static `script`/`stylesheet`/`image`/`font` GETs are allowed.
+  - Before writing, only the DRY_RUN lookup steps, the mission page's own reads
+    for the one authorized mission (the empty-body `getMission` form load and
+    `listeRapportDefDet` with that `IdMission`) and same-host static
+    `script`/`stylesheet`/`image`/`font` GETs are allowed.
   - The portal's own row-save XHR/fetch is allowed only inside a per-row window.
     That window opens immediately before the checkmark click and closes right
     after exact read-back. It allows at most 6 requests in at most 20 s, GET or
@@ -84,13 +102,15 @@ restart with the canary off cannot finish. It then lands on
 
 - **Plan:** the workflow is exactly `MODE_NORMAL`. There is no NeedsReview, the
   plan is writeable, and every rubrique is in {1, 2, 3, 7, 8, 12, 16, 28}. This
-  is checked by the API, the dispatcher, the runner and the adapter.
+  is checked by the API, the dispatcher, the runner and the adapter. The
+  adapter also refuses a planned non-zero vétusté (the golden sequence types
+  none) and an identity without both report references.
 - **Account:** the account is `acct-mcma-oujda` or `acct-mcma-nador`, MCMA and
   active. The employee has access to it, and the paired runner belongs to that
   employee and reports a READY session.
-- **Parent:** the parent DRY_RUN is `DRY_RUN_VERIFIED` (strict
-  reference/idSinistre + registration identity). Identity is re-verified on the
-  mission page and before every row.
+- **Parent:** the parent DRY_RUN is `DRY_RUN_VERIFIED`. The canary repeats the
+  same lookup and identity check itself, then re-verifies the live form and the
+  workflow before every row and before the calculation.
 - **One at a time:** no other EXECUTE dispatch is CLAIMED or RUNNING. This is
   checked inside the claim transaction and re-checked at start.
 - **Lease:** the execution lease is valid before and after every row mutation.
@@ -100,8 +120,8 @@ restart with the canary off cannot finish. It then lands on
 | Outcome | Meaning | Employee action |
 |---|---|---|
 | `READY_FOR_HUMAN_REVIEW` | Every row read back exactly. Header fields read back. Native calculation ran. Two independent summary reads reconcile TVA and TTC with the plan. | Review the visible browser, then perform the final portal action manually. |
-| `WRITE_ABORTED` | Any mismatch, violation, cancellation, lease loss or browser close. | The browser stays open (all network blocked) for up to 30 min. Inspect what was written and correct it manually. |
-| `IDENTITY_FAILED` | Search, identity or workflow failed before any mutation. | None. Nothing was written. |
+| `WRITE_ABORTED` | Any mismatch, violation, cancellation, lease loss or browser close. | If anything was typed, the browser stays open (all network blocked) for up to 30 min. Inspect what was written and correct it manually. |
+| `IDENTITY_FAILED` | No single fully matching mission, a form that disagrees, or a workflow other than Mode Normal -- before any mutation. | None. Nothing was written. |
 
 ## Evidence
 

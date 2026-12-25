@@ -1,56 +1,41 @@
 """The supervised Mode Normal golden canary, end to end against fakes.
 
-No real browser and no network: a fake Playwright-shaped browser/context/
-page whose every request (search POST, mission document, the portal's own
-row-save XHR) is routed through the REAL canary route handler, so the
-network policy is exercised in-loop. The golden DOM primitives themselves
-are covered by tests/portal/writer/test_golden_driver_parity.py; here a
-fake driver records the order in which the canary calls them.
+No real browser and no network: canary_replay_support's fake browser sends
+every request -- including the canary's own DRY_RUN lookup and saved-row
+reads and the portal's row save -- through the REAL shared guard, and its
+in-memory portal records what it received. The real-Chromium version of
+these scenarios is test_canary_isolated_browser.py.
 
 All dossier data is synthetic (the redacted 8,000 MAD shape)."""
 
 import asyncio
 import inspect
-from contextlib import asynccontextmanager
 from decimal import Decimal
 
 import pytest
 
+import canary_replay_support as replay
 from mcma.domain.enums import FormFieldSelector, RepairWorkflow
-from mcma.domain.rubriques import RUBRIQUE_CATALOG
-from mcma.domain.values import FormFieldIntent
+from mcma.core.money import Money
+from mcma.domain.values import FormFieldIntent, RubriqueId
 from mcma.mapping.wexia import parse_wexia
 from mcma.planning.plan import build_mission_normal_plan
 from mcma.portal import mode_normal_canary as canary_module
 from mcma.portal.browser import launch_browser
-from mcma.portal.capabilities import _FETCH_JSON_JS, SearchIdentifiers
-from mcma.portal.identity import _OBSERVE_IDENTITY_JS, ExpectedIdentity
-from mcma.portal.mission import _DETECT_WORKFLOW_JS
+from mcma.portal.identity import ExpectedIdentity
 from mcma.portal.mode_normal_canary import (
-    EDITING_ROW_COUNT_JS,
-    FIELD_TAG_JS,
-    PROBE_CALCULATIONS_JS,
-    READ_EDITING_ROW_JS,
-    READ_FIELD_JS,
-    READ_RENDERED_ROWS_JS,
-    READ_TOTALS_JS,
-    classify_table,
+    CanaryAbort,
+    canary_precondition_refusal,
     parse_portal_amount,
+    reconcile_saved_rows,
     run_mode_normal_golden_canary,
+    saved_totals_refusal,
 )
-from mcma.portal.mode_normal_live import (
-    ID_RUBRIQUE_SELECTOR,
-    MONTANT_HT_SELECTOR,
-    TAXE_SELECTOR,
-    ModeNormalLiveDriver,
-)
+from mcma.portal.mode_normal_live import ID_RUBRIQUE_SELECTOR, MONTANT_HT_SELECTOR, TAXE_SELECTOR, ModeNormalLiveDriver
+from mcma.portal.sinauto_mission_read import SavedRow, parse_saved_rows
 from mcma.portal.writer import PortalRowIntent, WriterPlanData, require_mcma_writer_account
 
-HOST = "sinauto.mamda-mcma.ma"
-ORIGIN = f"https://{HOST}"
-SAVE_PATH = "/SinAuto_MCMA/expertise/gestionExpert/saveRubriqueRow"
-PLATE = "11111-A-1"
-SINISTRE = "900001"
+PLAN_ROWS = [("3", "5000.00", "0"), ("7", "1200.00", "240.00"), ("12", "600.00", "120.00"), ("16", "840.00", "0")]
 
 
 # --------------------------------------------------------------------- #
@@ -58,7 +43,7 @@ SINISTRE = "900001"
 # --------------------------------------------------------------------- #
 
 
-def _payload():
+def _payload(*, claim_reference=replay.CLAIM_REF):
     lines = [
         {"item_type": "part", "item_name": "Porte avant gauche", "part_type": "recuperation",
          "is_original": False, "subtotal": "5000.00"},
@@ -69,20 +54,24 @@ def _payload():
         {"item_type": "labor", "item_name": "Main d'oeuvre peinture", "operation_type": "peinture",
          "subtotal": "600.00"},
     ]
+    extraction = {"numero_dossier": replay.MISSION_REF}
+    if claim_reference is not None:
+        extraction["numero_sinistre"] = claim_reference
     return {
-        "vehicule": {"license_plate": PLATE},
+        "vehicule": {"license_plate": replay.DOSSIER_PLATE},
         "dossier": {"mission_type": "normal", "incident_description": "MODE NORMAL",
-                    "id_sinistre": SINISTRE, "is_reform": False},
+                    "id_sinistre": replay.ID_SINISTRE, "is_reform": False},
         "chiffrages": [{
             "status": "approved", "scenario_type": "repair", "lignes_pieces": lines,
             "total_parts_cost": "5840.00", "total_labor_cost": "1800.00",
             "total_cost": "7640.00", "tax_amount": "360.00", "final_cost": "8000.00",
         }],
+        "observations_expert": {"rapport_extractions": [extraction]},
     }
 
 
-def _plan():
-    plan = build_mission_normal_plan(parse_wexia(_payload()))
+def _plan(**kw):
+    plan = build_mission_normal_plan(parse_wexia(_payload(**kw)))
     assert plan.is_writeable and [s.rubrique_id.value for s in plan.steps] == ["3", "7", "12", "16"]
     return plan
 
@@ -103,261 +92,8 @@ def _expected_identity(plan=None):
     plan = plan or _plan()
     e = plan.expected_identity
     return ExpectedIdentity(registration=e.registration, insurer_reference=e.insurer_reference,
-                            id_sinistre=e.id_sinistre)
-
-
-# --------------------------------------------------------------------- #
-# Fakes
-# --------------------------------------------------------------------- #
-
-
-def _render(amount: Decimal) -> str:
-    whole, frac = f"{amount:.2f}".split(".")
-    groups = []
-    while whole:
-        groups.insert(0, whole[-3:])
-        whole = whole[:-3]
-    return " ".join(groups) + "," + frac
-
-
-class FakeRequest:
-    def __init__(self, url, method, resource_type, *, navigation, frame, content_type=None, body=None):
-        self.url, self.method, self.resource_type = url, method, resource_type
-        self._navigation, self.frame, self.post_data = navigation, frame, body
-        self.headers = {"content-type": content_type} if content_type else {}
-
-    def is_navigation_request(self):
-        return self._navigation
-
-
-class FakeRoute:
-    def __init__(self, request):
-        self.request = request
-        self.outcome = None
-
-    async def continue_(self):
-        self.outcome = "continue"
-
-    async def abort(self, code=None):
-        self.outcome = "abort"
-
-
-class FakePage:
-    def __init__(self, context):
-        self.context = context
-        self.main_frame = object()
-        self.calls: list = []
-        self.goto_urls: list = []
-        self.handlers: dict = {}
-        # portal state
-        self.identity = {"registration": PLATE, "id_sinistre": SINISTRE}
-        self.workflow = {"normal": True, "pec": False}
-        self.candidates = [{"IdMission": 4242}]
-        self.rows: list = []          # rendered saved rows
-        self.saved: list = []         # (rubrique, ht, tva) decimals
-        self.editing = None
-        self.fields: dict = {}
-        self.missing_calc: list = []
-        self.totals_override = None
-        # fault injection
-        self.render_override: dict = {}
-        self.drop_save = False
-        self.save_requests = 1
-        self.calc_request = False
-        self.ajouter_request = False
-        self.on_checkmark = None
-        self.search_page_xhr = False
-
-    # -- network simulation via the real installed handler --
-    async def fire(self, url, method="GET", rtype="xhr", *, navigation=False, frame=None, ctype=None, body=None):
-        request = FakeRequest(url, method, rtype, navigation=navigation,
-                              frame=self.main_frame if frame is None else frame, content_type=ctype, body=body)
-        route = FakeRoute(request)
-        await self.context.route_handler(route)
-        return route.outcome == "continue"
-
-    async def goto(self, url):
-        self.goto_urls.append(url)
-        if not await self.fire(url, "GET", "document", navigation=True):
-            raise RuntimeError("net::ERR_BLOCKED_BY_CLIENT")
-        if url.endswith("/frontexpert") and self.search_page_xhr:
-            await self.fire(ORIGIN + "/SinAuto_MCMA/expertise/notification/count", "POST", "xhr",
-                            ctype="application/x-www-form-urlencoded", body="a=1")
-
-    async def wait_for_timeout(self, ms):
-        await asyncio.sleep(0)
-
-    def on(self, event, cb):
-        self.handlers.setdefault(event, []).append(cb)
-
-    def employee_closes(self):
-        for cb in self.handlers.get("close", []):
-            cb()
-        self.context.fire_close()
-
-    async def evaluate(self, script, arg=None):
-        if script is _FETCH_JSON_JS:
-            url, payload = arg
-            body = "&".join(f"{k}={v}" for k, v in payload.items())
-            if not await self.fire(url, "POST", "fetch", ctype="application/x-www-form-urlencoded", body=body):
-                raise RuntimeError("fetch blocked")
-            return {"data": list(self.candidates)}
-        if script is _OBSERVE_IDENTITY_JS:
-            return dict(self.identity)
-        if script is _DETECT_WORKFLOW_JS:
-            return dict(self.workflow)
-        if script is READ_RENDERED_ROWS_JS:
-            return [dict(r) for r in self.rows]
-        if script is EDITING_ROW_COUNT_JS:
-            n = 1 if self.editing is not None else 0
-            return {"ht": n, "rub": n}
-        if script is READ_EDITING_ROW_JS:
-            e = self.editing or {}
-            return {"rubrique": e.get("rubrique"), "ht": e.get("ht"), "taxe": e.get("taxe")}
-        if script is PROBE_CALCULATIONS_JS:
-            return list(self.missing_calc)
-        if script is READ_TOTALS_JS:
-            if self.totals_override is not None:
-                return dict(self.totals_override)
-            tva = sum((t for _, _, t in self.saved), Decimal("0"))
-            ht = sum((h for _, h, _ in self.saved), Decimal("0"))
-            return {"total_tva": _render(tva), "total_ttc": _render(ht + tva)}
-        if script is FIELD_TAG_JS:
-            return "input"
-        if script is READ_FIELD_JS:
-            return self.fields.get(arg)
-        if isinstance(script, str) and script.startswith("() => document.querySelectorAll('#"):
-            return 1
-        raise AssertionError(f"unexpected script: {str(script)[:60]}")
-
-    def add_saved_row(self, rubrique, ht, tva, *, label=True):
-        self.saved.append((rubrique, Decimal(ht), Decimal(tva)))
-        cell = RUBRIQUE_CATALOG[rubrique] if label else rubrique
-        self.rows.append({"index": len(self.rows), "rubrique_cell": cell,
-                          "MontantHT": _render(Decimal(ht)), "Taxe": _render(Decimal(tva))})
-
-
-class FakeDriver:
-    def __init__(self, page):
-        self.page = page
-
-    async def ensure_vehicle_repairable(self):
-        self.page.calls.append("veh")
-        return True
-
-    async def click_ajouter(self):
-        self.page.calls.append("ajouter")
-        if self.page.ajouter_request:
-            await self.page.fire(ORIGIN + "/SinAuto_MCMA/expertise/gestionExpert/addRow", "POST",
-                                 ctype="application/x-www-form-urlencoded", body="x=1")
-        self.page.editing = {"rubrique": None, "ht": None, "taxe": None}
-
-    async def safe_select_option(self, selector, value):
-        self.page.calls.append(("select", selector, value))
-        if selector == ID_RUBRIQUE_SELECTOR:
-            self.page.editing["rubrique"] = value
-        else:
-            self.page.fields[selector] = value
-        return True
-
-    async def safe_fill_input(self, selector, value):
-        self.page.calls.append(("fill", selector, value))
-        if selector == MONTANT_HT_SELECTOR:
-            self.page.editing["ht"] = value
-        elif selector == TAXE_SELECTOR:
-            self.page.editing["taxe"] = value
-        else:
-            self.page.fields[selector] = value
-        return True
-
-    async def click_row_checkmark(self):
-        page = self.page
-        page.calls.append("checkmark")
-        if page.on_checkmark is not None:
-            await page.on_checkmark(page)
-        ok = True
-        for _ in range(page.save_requests):
-            ok = await page.fire(ORIGIN + SAVE_PATH, "POST", "xhr", ctype="application/x-www-form-urlencoded",
-                                 body="IdRubrique=1&MontantHT=1&Taxe=0") and ok
-        if ok and not page.drop_save and page.editing is not None:
-            e = page.editing
-            rubrique = e["rubrique"]
-            ht = Decimal(e["ht"])
-            tva = Decimal(e["taxe"]) if e["taxe"] else Decimal("0")
-            page.saved.append((rubrique, ht, tva))
-            rendered_ht = page.render_override.get(rubrique, _render(ht))
-            page.rows.append({"index": len(page.rows), "rubrique_cell": RUBRIQUE_CATALOG[rubrique],
-                              "MontantHT": rendered_ht, "Taxe": _render(tva)})
-            page.editing = None
-
-    async def trigger_native_calculations(self):
-        self.page.calls.append("calc")
-        if self.page.calc_request:
-            await self.page.fire(ORIGIN + "/SinAuto_MCMA/expertise/gestionExpert/calculer", "POST",
-                                 ctype="application/x-www-form-urlencoded", body="a=1")
-        return {}
-
-
-class FakeContext:
-    def __init__(self, options):
-        self.options = options
-        self.route_handler = None
-        self.ws_handler = None
-        self.handlers: dict = {}
-        self.closed = False
-        self.page = FakePage(self)
-
-    async def new_page(self):
-        return self.page
-
-    async def route(self, pattern, handler):
-        self.route_handler = handler
-
-    async def route_web_socket(self, pattern, handler):
-        self.ws_handler = handler
-
-    def on(self, event, cb):
-        self.handlers.setdefault(event, []).append(cb)
-
-    def fire_close(self):
-        for cb in self.handlers.get("close", []):
-            cb()
-
-    async def close(self):
-        if not self.closed:
-            self.closed = True
-            self.fire_close()
-
-
-class FakeBrowser:
-    def __init__(self, configure):
-        self.contexts: list = []
-        self.configure = configure
-
-    async def new_context(self, **options):
-        context = FakeContext(options)
-        self.configure(context.page)
-        self.contexts.append(context)
-        return context
-
-
-class Harness:
-    def __init__(self, configure=lambda page: None):
-        self.launches: list = []
-        self.browser = FakeBrowser(configure)
-
-    @asynccontextmanager
-    async def launcher(self, *, headless):
-        self.launches.append(headless)
-        yield self.browser
-
-    @property
-    def page(self) -> FakePage:
-        return self.browser.contexts[0].page
-
-    @property
-    def context(self) -> FakeContext:
-        return self.browser.contexts[0]
+                            id_sinistre=e.id_sinistre, mission_reference=e.mission_reference,
+                            claim_reference=e.claim_reference)
 
 
 class FakePermit:
@@ -373,7 +109,7 @@ class FakePermit:
 
 
 def _run(harness, *, plan=None, writer_plan=None, permit=None, account="acct-mcma-oujda",
-         on_ready=None, evidence=None, host=HOST, close_on_ready=True):
+         evidence=None, close_on_ready=True, expected=None):
     plan = plan or _plan()
     writer_plan = writer_plan or _writer_plan(plan)
     permit = permit or FakePermit(account)
@@ -381,8 +117,6 @@ def _run(harness, *, plan=None, writer_plan=None, permit=None, account="acct-mcm
 
     async def _on_ready():
         ready_calls.append(True)
-        if on_ready is not None:
-            await on_ready()
         if close_on_ready:
             harness.page.employee_closes()
 
@@ -391,11 +125,10 @@ def _run(harness, *, plan=None, writer_plan=None, permit=None, account="acct-mcm
     async def go():
         return await run_mode_normal_golden_canary(
             {"cookies": [], "origins": []},
-            expected_identity=_expected_identity(plan), writer_plan=writer_plan,
-            identifiers=SearchIdentifiers(matricule=PLATE),
+            expected_identity=expected or _expected_identity(plan), writer_plan=writer_plan,
             writer_account=require_mcma_writer_account(account, entity="MCMA", active=True),
             permit=permit, on_ready_for_review=_on_ready, on_evidence=collected.append,
-            host=host, launcher=harness.launcher, driver_factory=FakeDriver,
+            launcher=harness.launcher, driver_factory=replay.FakeDriver,
             abort_hold_seconds=0.01, readback_attempts=2, readback_interval_ms=0,
         )
 
@@ -407,65 +140,181 @@ def _row_mutations(page):
     return [c for c in page.calls if c != "calc"]
 
 
+def _saved(portal):
+    return [(r["IdRubrique"], Decimal(r["MontantHT"]), Decimal(r["Taxe"])) for r in portal.saved]
+
+
+def _assert_guarded(harness):
+    """No request was ever continued: the guard fetched every admitted one."""
+    assert "continue" not in harness.route_outcomes()
+
+
 # --------------------------------------------------------------------- #
 # Success: the redacted 8,000 MAD scenario
 # --------------------------------------------------------------------- #
 
 
 def test_redacted_8000_scenario_reaches_ready_for_human_review():
-    harness = Harness()
+    harness = replay.Harness()
     evidence: list = []
     outcome, ready, _ = _run(harness, evidence=evidence)
 
     assert outcome == "READY_FOR_HUMAN_REVIEW"
     assert ready == [True]
     assert harness.launches == [False]  # visible browser
-    assert [(r, str(h), str(t)) for r, h, t in harness.page.saved] == [
-        ("3", "5000.00", "0"), ("7", "1200.00", "240.00"), ("12", "600.00", "120.00"), ("16", "840.00", "0"),
-    ]
-    assert harness.page.goto_urls[0] == f"{ORIGIN}/SinAuto_MCMA/expertise/frontexpert"
-    assert harness.page.goto_urls[1].startswith(f"{ORIGIN}/SinAuto_MCMA/expertise/gestionExpert/getSinistre/")
+    assert _saved(harness.portal) == [(r, Decimal(h), Decimal(t)) for r, h, t in PLAN_ROWS]
+    received = harness.portal.received
+    # the DRY_RUN lookup, step for step, before anything else
+    assert received[:4] == [("GET", replay.SEARCH_PAGE), ("POST", replay.SEARCH),
+                            ("GET", replay.OPEN), ("GET", replay.INDEX)]
+    assert len(harness.portal.writes()) == 4
     options = harness.context.options
     assert options["accept_downloads"] is False and options["service_workers"] == "block"
     assert "proxy" not in options and "ignore_https_errors" not in options
     assert evidence[-1]["outcome"] == "READY_FOR_HUMAN_REVIEW" and evidence[-1]["rows_written"] == 4
     window = [r for r in evidence[-1]["records"] if r["reason"] == "ROW_WINDOW"]
     assert [r["row_index"] for r in window] == [0, 1, 2, 3]
-    assert all(r["decision"] == "ALLOW" and r["path"] == SAVE_PATH for r in window)
+    assert all(r["decision"] == "ALLOW" and r["path"] == replay.SAVE and r["status"] == 200 for r in window)
+    _assert_guarded(harness)
 
 
 def test_golden_row_sequence_is_used_exactly_and_zero_tax_is_not_typed():
-    harness = Harness()
+    harness = replay.Harness()
     _run(harness)
     expected = []
-    for rubrique, ht, tva in (("3", "5000.00", None), ("7", "1200.00", "240.00"),
-                              ("12", "600.00", "120.00"), ("16", "840.00", None)):
+    for rubrique, ht, tva in PLAN_ROWS:
         expected += ["veh", "ajouter", ("select", ID_RUBRIQUE_SELECTOR, rubrique), ("fill", MONTANT_HT_SELECTOR, ht)]
-        if tva is not None:
+        if tva != "0":
             expected.append(("fill", TAXE_SELECTOR, tva))
         expected.append("checkmark")
     assert _row_mutations(harness.page) == expected
     assert harness.page.calls[-1] == "calc"
 
 
-def test_existing_exact_planned_row_is_not_rewritten():
-    def configure(page):
-        page.add_saved_row("3", "5000.00", "0")
-    harness = Harness(configure)
+def test_an_exact_saved_row_is_recognized_by_idrubrique_and_not_rewritten():
+    harness = replay.Harness(lambda page: page.portal.saved.append(replay.saved_row(1, "3", "5000", "0")))
     outcome, _, _ = _run(harness)
     assert outcome == "READY_FOR_HUMAN_REVIEW"
     assert ("select", ID_RUBRIQUE_SELECTOR, "3") not in harness.page.calls
-    assert harness.page.calls.count("checkmark") == 3
+    assert len(harness.portal.writes()) == 3
 
 
 def test_approved_header_fields_are_filled_and_read_back():
     plan = _plan()
     field = FormFieldIntent(FormFieldSelector.KILOMETRAGE, "85000",
                             (RepairWorkflow.MODE_NORMAL, RepairWorkflow.GARAGE_CONVENTIONNE))
-    harness = Harness()
+    harness = replay.Harness()
     outcome, _, _ = _run(harness, plan=plan, writer_plan=_writer_plan(plan, form_fields=(field,)))
     assert outcome == "READY_FOR_HUMAN_REVIEW"
     assert ("fill", "#Kilometrage", "85000") in harness.page.calls
+
+
+# --------------------------------------------------------------------- #
+# A wrong, ambiguous or unconfirmed mission: IDENTITY_FAILED, zero writes
+# --------------------------------------------------------------------- #
+
+
+def _ambiguous(page):
+    page.portal.search_rows.append(replay.matching_row(IdSinistre="4810999", IdMission="5199999"))
+
+
+@pytest.mark.parametrize("configure,reason", [
+    (_ambiguous, "AMBIGUOUS_CANDIDATES"),
+    (lambda page: page.portal.search_rows.clear(), "NO_MATCHING_CANDIDATE"),
+    (lambda page: page.portal.search_rows.__setitem__(0, replay.matching_row(Matricule="11111-B-01")),
+     "NO_MATCHING_CANDIDATE"),
+    (lambda page: page.portal.search_rows.append(replay.matching_row(IdMission="5199999", ReferenceCie="SIN-X")),
+     "CONFLICTING_CANDIDATES"),
+    (lambda page: page.portal.form.update({"id_mission": "5199999"}), "FORM_MISSION_MISMATCH"),
+    (lambda page: page.portal.form.update({"id_sinistre": "4810999"}), "FORM_SINISTRE_MISMATCH"),
+    (lambda page: page.portal.form.update({"reference_mission": "MCMTEST00999"}), "FORM_MISSION_REFERENCE_MISMATCH"),
+    (lambda page: page.portal.form.update({"matricule": "22222-B-2"}), "FORM_PLATE_MISMATCH"),
+    (lambda page: setattr(page, "form_loads_by_script", False), "FORM_FIELD_MISSING_OR_DUPLICATED"),
+])
+def test_a_wrong_or_ambiguous_mission_ends_identity_failed_with_zero_writes(configure, reason):
+    harness = replay.Harness(configure)
+    outcome, ready, evidence = _run(harness)
+    assert outcome == "IDENTITY_FAILED"
+    assert evidence[-1]["reason"] == reason
+    assert ready == []
+    assert harness.page.calls == []
+    assert harness.portal.writes() == []
+    assert evidence[-1]["rows_written"] == 0
+    _assert_guarded(harness)
+
+
+def test_an_ambiguous_search_never_opens_any_mission():
+    harness = replay.Harness(_ambiguous)
+    _run(harness)
+    assert harness.portal.received == [("GET", replay.SEARCH_PAGE), ("POST", replay.SEARCH)]
+
+
+@pytest.mark.parametrize("workflow", [{"normal": False, "pec": True}, {"normal": True, "pec": True},
+                                      {"normal": False, "pec": False}])
+def test_a_mission_that_is_not_mode_normal_ends_identity_failed_with_zero_writes(workflow):
+    harness = replay.Harness(lambda page: page.workflow.update(workflow))
+    outcome, _, evidence = _run(harness)
+    assert outcome == "IDENTITY_FAILED"
+    assert evidence[-1]["reason"] == "IDENTITY_OR_NAVIGATION_FAILED"
+    assert harness.page.calls == [] and harness.portal.writes() == []
+
+
+@pytest.mark.parametrize("step,reply,reason", [
+    (("GET", replay.OPEN), replay.redirect("/SinAuto_MCMA/login"), "UNEXPECTED_REDIRECT"),
+    (("GET", replay.OPEN), replay.redirect(replay.INDEX, 301), "UNEXPECTED_REDIRECT"),
+    (("GET", replay.SEARCH_PAGE), replay.redirect("/SinAuto_MCMA/login"), "UNEXPECTED_REDIRECT"),
+    (("POST", replay.SEARCH), replay.redirect("/SinAuto_MCMA/login", 307), "UNEXPECTED_REDIRECT"),
+    (("GET", replay.INDEX), replay.redirect("/SinAuto_MCMA/login"), "UNEXPECTED_REDIRECT"),
+])
+def test_an_unexpected_redirect_in_the_lookup_is_refused_before_the_hop(step, reply, reason):
+    harness = replay.Harness(lambda page: page.portal.overrides.update({step: reply}))
+    outcome, _, evidence = _run(harness)
+    assert outcome == "WRITE_ABORTED"
+    assert evidence[-1]["reason"] == reason
+    assert ("GET", "/SinAuto_MCMA/login") not in harness.portal.received
+    assert harness.page.calls == [] and harness.portal.writes() == []
+    _assert_guarded(harness)
+
+
+def test_an_unreviewed_request_while_the_mission_page_loads_aborts_with_zero_writes():
+    harness = replay.Harness(lambda page: setattr(page, "extra_index_xhr", True))
+    outcome, _, evidence = _run(harness)
+    assert outcome == "WRITE_ABORTED"
+    assert evidence[-1]["reason"] == "NETWORK_VIOLATION"
+    assert harness.page.calls == [] and harness.portal.writes() == []
+    assert ("POST", "/SinAuto_MCMA/expertise/notification/count") not in harness.portal.received
+
+
+# --------------------------------------------------------------------- #
+# Existing saved rows, reconciled by IdRubrique before any mutation
+# --------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("rows,reason", [
+    ([replay.saved_row(1, "3", "5000", "0"), replay.saved_row(2, "3", "5000", "0")], "DUPLICATE_SAVED_ROW"),
+    ([replay.saved_row(1, "1", "100", "20")], "UNEXPECTED_SAVED_ROW"),
+    ([replay.saved_row(1, "7", "999", "240")], "SAVED_ROW_MISMATCH"),
+    ([replay.saved_row(1, "7", "1200", "200")], "SAVED_ROW_MISMATCH"),
+    ([replay.saved_row(1, "7", "1200", "240", ttc="1400")], "SAVED_ROW_MISMATCH"),
+    ([replay.saved_row(1, "7", "1200", "240", vetuste="50")], "SAVED_ROW_MISMATCH"),
+])
+def test_unexpected_or_conflicting_saved_rows_abort_before_any_mutation(rows, reason):
+    harness = replay.Harness(lambda page: page.portal.saved.extend(rows))
+    outcome, _, evidence = _run(harness)
+    assert outcome == "WRITE_ABORTED"
+    assert evidence[-1]["reason"] == reason
+    assert harness.page.calls == [] and harness.portal.writes() == []
+
+
+@pytest.mark.parametrize("body", ['{"data": []}', "not json", '{"aaData": [{"IdRubrique": "3"}]}',
+                                  '{"aaData": [{"IdRapportDefDet": "1", "IdRubrique": "3", "MontantHT": 5000.5,'
+                                  ' "Taxe": "0", "MontantTTC": "5000.5", "MontantVetuste": "0"}]}'])
+def test_unreadable_saved_rows_abort_before_any_mutation(body):
+    harness = replay.Harness(lambda page: setattr(page.portal, "saved_rows_body", body))
+    outcome, _, evidence = _run(harness)
+    assert outcome == "WRITE_ABORTED"
+    assert evidence[-1]["reason"] == "SAVED_ROWS_UNREADABLE"
+    assert harness.portal.writes() == []
 
 
 # --------------------------------------------------------------------- #
@@ -481,76 +330,90 @@ def _aborted(harness, **kw):
     return evidence[-1]
 
 
-def test_readback_amount_mismatch_aborts_and_stops_writing():
-    harness = Harness(lambda page: page.render_override.update({"7": "1 300,00"}))
+def test_a_saved_amount_that_differs_from_the_plan_aborts_and_stops_writing():
+    harness = replay.Harness(lambda page: page.portal.store_override.update({"7": {"MontantHT": "1300.0000",
+                                                                                  "MontantTTC": "1540.0000"}}))
     ev = _aborted(harness)
-    assert ev["reason"] == "READBACK_EXISTING_ROW_MISMATCH"
-    assert harness.page.calls.count("checkmark") == 2  # rows 3 and 7 only
+    assert ev["reason"] == "READBACK_SAVED_ROW_MISMATCH"
+    assert len(harness.portal.writes()) == 2  # rows 3 and 7 only
     assert "calc" not in harness.page.calls
 
 
+def test_a_save_that_lands_under_another_rubrique_aborts():
+    harness = replay.Harness(lambda page: page.portal.store_override.update({"12": {"IdRubrique": "11"}}))
+    assert _aborted(harness)["reason"] == "READBACK_UNEXPECTED_SAVED_ROW"
+    assert len(harness.portal.writes()) == 3
+
+
+def test_a_previously_saved_row_that_changes_during_a_save_aborts():
+    def on_save(portal):
+        if len(portal.saved) == 2:
+            portal.saved[0]["IdRapportDefDet"] = "777"  # row 3 replaced under another id
+    harness = replay.Harness(lambda page: setattr(page.portal, "on_save", on_save))
+    assert _aborted(harness)["reason"] == "READBACK_ROW_SET_CHANGED"
+    assert len(harness.portal.writes()) == 2
+
+
 def test_row_that_never_persists_aborts():
-    harness = Harness(lambda page: setattr(page, "drop_save", True))
+    harness = replay.Harness(lambda page: setattr(page.portal, "drop_save", True))
     assert _aborted(harness)["reason"] == "READBACK_ROW_NOT_PERSISTED"
-
-
-@pytest.mark.parametrize("rows,reason", [
-    ([("3", "5000.00", "0"), ("3", "5000.00", "0")], "DUPLICATE_RUBRIQUE_ROW"),
-    ([("1", "100.00", "20.00")], "UNEXPECTED_EXISTING_ROW"),
-    ([("7", "999.00", "240.00")], "EXISTING_ROW_MISMATCH"),
-])
-def test_unexpected_or_conflicting_existing_rows_abort_before_any_mutation(rows, reason):
-    def configure(page):
-        for r in rows:
-            page.add_saved_row(*r)
-    harness = Harness(configure)
-    assert _aborted(harness)["reason"] == reason
-    assert harness.page.calls == []
+    assert len(harness.portal.writes()) == 1
 
 
 def test_row_save_window_request_cap_breach_aborts():
-    harness = Harness(lambda page: setattr(page, "save_requests", 7))
+    harness = replay.Harness(lambda page: setattr(page, "save_requests", 7))
     ev = _aborted(harness)
     assert ev["reason"] == "NETWORK_VIOLATION"
     assert any(r["reason"] == "WINDOW_CAP" for r in ev["records"])
+    assert len(harness.portal.writes()) == 6
 
 
 def test_request_outside_the_row_window_aborts():
-    harness = Harness(lambda page: setattr(page, "ajouter_request", True))
+    harness = replay.Harness(lambda page: setattr(page, "ajouter_request", True))
     ev = _aborted(harness)
     assert ev["reason"] == "NETWORK_VIOLATION"
     assert any(r["reason"] == "XHR_OUTSIDE_WINDOW" for r in ev["records"])
     assert "checkmark" not in harness.page.calls
+    assert harness.portal.writes() == []
 
 
 def test_native_calculation_gets_no_network_window():
-    harness = Harness(lambda page: setattr(page, "calc_request", True))
+    harness = replay.Harness(lambda page: setattr(page, "calc_request", True))
     ev = _aborted(harness)
     assert ev["reason"] == "NETWORK_VIOLATION"
     assert ev["rows_written"] == 4
 
 
 def test_missing_native_calculation_function_aborts_without_triggering():
-    harness = Harness(lambda page: setattr(page, "missing_calc", ["CalculerMontantTTC"]))
+    harness = replay.Harness(lambda page: setattr(page, "missing_calc", ["CalculerMontantTTC"]))
     assert _aborted(harness)["reason"] == "NATIVE_CALCULATION_MISSING"
     assert "calc" not in harness.page.calls
 
 
 @pytest.mark.parametrize("totals,reason", [
-    ({"total_tva": "400,00", "total_ttc": "8 000,00"}, "SUMMARY_TVA_MISMATCH"),
-    ({"total_tva": "360,00", "total_ttc": "8 040,00"}, "SUMMARY_TTC_MISMATCH"),
-    ({"total_tva": None, "total_ttc": "8 000,00"}, "SUMMARY_TVA_MISMATCH"),
+    ({"total_tva": "400,00", "total_ttc": "8 000,00"}, "SUMMARY_TVA_MISMATCH"),
+    ({"total_tva": "360,00", "total_ttc": "8 040,00"}, "SUMMARY_TTC_MISMATCH"),
+    ({"total_tva": None, "total_ttc": "8 000,00"}, "SUMMARY_TVA_MISMATCH"),
 ])
 def test_summary_that_does_not_reconcile_aborts(totals, reason):
-    harness = Harness(lambda page: setattr(page, "totals_override", totals))
+    harness = replay.Harness(lambda page: setattr(page, "totals_override", totals))
     assert _aborted(harness)["reason"] == reason
 
 
+def test_identity_that_changes_mid_run_aborts_before_the_next_mutation():
+    async def swap(page):
+        if page.calls.count("checkmark") == 1:
+            page.dom_form["id_mission"] = "5199999"
+    harness = replay.Harness(lambda page: setattr(page, "on_checkmark", swap))
+    assert _aborted(harness)["reason"] == "IDENTITY_OR_WORKFLOW_CHANGED"
+    assert len(harness.portal.writes()) == 1
+
+
 def test_browser_closed_mid_run_aborts():
-    async def close_after_first(page):
+    async def close_after_second(page):
         if page.calls.count("checkmark") == 2:
             page.employee_closes()
-    harness = Harness(lambda page: setattr(page, "on_checkmark", close_after_first))
+    harness = replay.Harness(lambda page: setattr(page, "on_checkmark", close_after_second))
     assert _aborted(harness)["reason"] == "BROWSER_CLOSED"
     assert harness.page.calls.count("checkmark") == 2
 
@@ -561,7 +424,7 @@ def test_lease_loss_mid_run_aborts_before_the_next_mutation():
     async def invalidate(page):
         if page.calls.count("checkmark") == 1:
             permit.valid = False
-    harness = Harness(lambda page: setattr(page, "on_checkmark", invalidate))
+    harness = replay.Harness(lambda page: setattr(page, "on_checkmark", invalidate))
     assert _aborted(harness, permit=permit)["reason"] == "LEASE_INVALID"
     assert harness.page.calls.count("checkmark") == 1
 
@@ -576,18 +439,17 @@ def test_cancellation_fails_closed_and_closes_the_browser():
             gate.set()
             await asyncio.sleep(3600)
 
-        harness = Harness(lambda page: setattr(page, "on_checkmark", block))
+        harness = replay.Harness(lambda page: setattr(page, "on_checkmark", block))
         harness_box["h"] = harness
         evidence: list = []
         plan = _plan()
         task = asyncio.ensure_future(run_mode_normal_golden_canary(
             {}, expected_identity=_expected_identity(plan), writer_plan=_writer_plan(plan),
-            identifiers=SearchIdentifiers(matricule=PLATE),
             writer_account=require_mcma_writer_account("acct-mcma-oujda", entity="MCMA", active=True),
             permit=FakePermit(), on_ready_for_review=lambda: asyncio.sleep(0), on_evidence=evidence.append,
-            launcher=harness.launcher, driver_factory=FakeDriver, abort_hold_seconds=0.01,
+            launcher=harness.launcher, driver_factory=replay.FakeDriver, abort_hold_seconds=0.01,
         ))
-        await gate.wait()
+        await asyncio.wait_for(gate.wait(), timeout=30)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -599,34 +461,18 @@ def test_cancellation_fails_closed_and_closes_the_browser():
 
 
 # --------------------------------------------------------------------- #
-# Refused before any browser mutation
+# Refused before any browser is launched
 # --------------------------------------------------------------------- #
 
 
-@pytest.mark.parametrize("mutate,expected", [
-    (lambda page: page.identity.update({"registration": "22222-B-2"}), "IDENTITY_FAILED"),
-    (lambda page: page.identity.update({"id_sinistre": "900002"}), "IDENTITY_FAILED"),
-    (lambda page: page.workflow.update({"normal": False, "pec": True}), "IDENTITY_FAILED"),
-    (lambda page: page.candidates.append({"IdMission": 4243}), "IDENTITY_FAILED"),
-    (lambda page: page.candidates.clear(), "IDENTITY_FAILED"),
-    (lambda page: setattr(page, "search_page_xhr", True), "WRITE_ABORTED"),
-])
-def test_identity_workflow_and_search_failures_never_mutate(mutate, expected):
-    harness = Harness(mutate)
-    outcome, ready, _ = _run(harness)
-    assert outcome == expected
-    assert ready == []
-    assert harness.page.calls == []
-
-
-@pytest.mark.parametrize("case", ["pec", "unprofiled", "mamda", "permit_mismatch", "host", "lease"])
+@pytest.mark.parametrize("case", ["pec", "unprofiled", "mamda", "permit_mismatch", "lease", "vetuste",
+                                  "no_claim_reference"])
 def test_preconditions_refuse_before_any_browser_is_launched(case):
     plan = _plan()
     kwargs: dict = {}
     if case == "pec":
         kwargs["writer_plan"] = _writer_plan(plan, workflow=RepairWorkflow.GARAGE_CONVENTIONNE)
     elif case == "unprofiled":
-        from mcma.domain.values import RubriqueId
         first = plan.steps[0]
         kwargs["writer_plan"] = WriterPlanData(
             repair_workflow=RepairWorkflow.MODE_NORMAL,
@@ -636,13 +482,19 @@ def test_preconditions_refuse_before_any_browser_is_launched(case):
         kwargs["account"] = "acct-mamda-oujda"
     elif case == "permit_mismatch":
         kwargs["permit"] = FakePermit("acct-mcma-nador")
-    elif case == "host":
-        kwargs["host"] = "127.0.0.1:8080"
     elif case == "lease":
         permit = FakePermit()
         permit.valid = False
         kwargs["permit"] = permit
-    harness = Harness()
+    elif case == "vetuste":
+        first = plan.steps[1]
+        kwargs["writer_plan"] = WriterPlanData(
+            repair_workflow=RepairWorkflow.MODE_NORMAL,
+            row_intents=(PortalRowIntent(first.rubrique_id, first.ht, first.tva, Money(Decimal("10.00"))),),
+        )
+    elif case == "no_claim_reference":
+        kwargs["expected"] = _expected_identity(_plan(claim_reference=None))
+    harness = replay.Harness()
     outcome, ready, evidence = _run(harness, plan=plan, **kwargs)
     assert outcome == "WRITE_ABORTED"
     assert ready == []
@@ -650,16 +502,69 @@ def test_preconditions_refuse_before_any_browser_is_launched(case):
     assert evidence[-1]["reason"].startswith("PRECONDITION_")
 
 
+@pytest.mark.parametrize("host,refused", [("sinauto.mamda-mcma.ma", False), ("127.0.0.1:8080", False),
+                                          ("evil.example.test", True), ("10.0.0.5", True)])
+def test_the_portal_layer_host_rule(host, refused):
+    plan = _plan()
+    refusal = canary_precondition_refusal(
+        _writer_plan(plan), require_mcma_writer_account("acct-mcma-oujda", entity="MCMA", active=True),
+        FakePermit(), host, _expected_identity(plan),
+    )
+    assert (refusal == "HOST_NOT_PINNED") is refused
+
+
+# --------------------------------------------------------------------- #
+# Reconciliation by IdRubrique (pure)
+# --------------------------------------------------------------------- #
+
+
+def _rows(*rows):
+    import json
+    return parse_saved_rows(json.dumps({"aaData": list(rows)}))
+
+
+def test_reconciliation_matches_idrubrique_never_labels():
+    plan = _writer_plan()
+    rows = _rows(replay.saved_row(1, "3", "5000", "0") | {"LibRubrique": "FOURNITURES CARROSSERIE (RÉCUPÉRABLES)"},
+                 replay.saved_row(2, "7", "1200", "240") | {"LibRubrique": "anything at all"})
+    assert set(reconcile_saved_rows(rows, plan)) == {"3", "7"}
+    with pytest.raises(CanaryAbort):
+        reconcile_saved_rows(_rows(replay.saved_row(1, "11", "5000", "0") | {"LibRubrique": "3"}), plan)
+
+
+def test_saved_totals_must_equal_the_plan():
+    plan = _writer_plan()
+    full = reconcile_saved_rows(_rows(*[replay.saved_row(i, r, h, t) for i, (r, h, t) in enumerate(PLAN_ROWS)]), plan)
+    assert saved_totals_refusal(full, plan) is None
+    partial = {k: v for k, v in full.items() if k != "16"}
+    assert saved_totals_refusal(partial, plan) == "FINAL_ROW_SET_MISMATCH"
+    skewed = dict(full)
+    skewed["16"] = SavedRow(full["16"].row_id, "16", Decimal("840"), Decimal("1"), Decimal("841"), Decimal("0"))
+    assert saved_totals_refusal(skewed, plan) == "SAVED_TOTAL_TVA_MISMATCH"
+
+
 # --------------------------------------------------------------------- #
 # Structural guarantees
 # --------------------------------------------------------------------- #
 
 
-def test_production_defaults_are_the_golden_driver_and_a_visible_browser():
+def test_production_entry_point_takes_no_host_and_defaults_to_the_golden_driver_and_a_visible_browser():
     params = inspect.signature(run_mode_normal_golden_canary).parameters
+    assert "host" not in params and "identifiers" not in params
     assert params["driver_factory"].default is ModeNormalLiveDriver
     assert params["launcher"].default is launch_browser
-    assert params["host"].default == HOST
+    source = inspect.getsource(run_mode_normal_golden_canary)
+    assert "host=DEFAULT_SINAUTO_HOST" in source
+    assert "launcher(headless=False)" in inspect.getsource(canary_module._run_canary)
+
+
+def test_the_canary_uses_the_dry_run_lookup_and_identity_check():
+    source = inspect.getsource(canary_module)
+    for shared in ("open_verified_mission(", "verify_form(", "read_live_form(", "fetch_saved_rows("):
+        assert shared in source
+    for retired in ("ReadCapability", "observe_identity", "verify_identity", "canary_search_contracts",
+                    "READ_RENDERED_ROWS_JS", "classify_table"):
+        assert retired not in source
 
 
 def _executable_strings(module) -> list:
@@ -681,34 +586,39 @@ def _executable_strings(module) -> list:
 
 
 def test_canary_code_has_no_final_action_charge_write_or_own_request():
+    """The canary's own requests are only the shared reader's exact reads;
+    neither canary module carries a request, a final action or a charge
+    write of its own.
+
+    What is policed is a way to SEND a request (a fetch call, an XHR
+    object, jQuery's ajax helpers, a form submit, a continued route), not
+    the word XMLHttpRequest: the policy legitimately compares the
+    X-Requested-With header VALUE against it."""
     import mcma.portal.canary_network as network_module
 
+    request_senders = ("fetch(", "new XMLHttpRequest", "XMLHttpRequest(", ".open(", "$.ajax", "jQuery.ajax",
+                       "$.post", "$.get", ".submit(", "sendBeacon", "continue_(")
+    final_or_charge = ("MontantChargeMutuelle", "MontantChargeSocietaire", "ignore_https_errors", "Valider",
+                       "Enregistrer", "Cloture", "Clôture", "ajouterDocument")
     for module in (canary_module, network_module):
         for text in _executable_strings(module):
-            for forbidden in ("fetch(", "XMLHttpRequest", "$.ajax", "MontantChargeMutuelle",
-                              "MontantChargeSocietaire", "ignore_https_errors", "Valider", "Enregistrer",
-                              "Cloture", "Clôture", "ajouterDocument", ".submit("):
+            for forbidden in request_senders + final_or_charge:
                 assert forbidden not in text, (module.__name__, forbidden)
+    # The narrowing is deliberate, not a blind spot: the header check is
+    # there, and a real sender would still be caught.
+    assert "XMLHttpRequest" in _executable_strings(network_module)
+    assert any(s in "new XMLHttpRequest(); x.open('POST', u)" for s in request_senders)
+    # The scan really does see the scripts it is meant to police.
+    assert any("CalculerMontantTTC" in t for t in _executable_strings(canary_module))
     # The scan really does see the scripts it is meant to police.
     assert any("CalculerMontantTTC" in t for t in _executable_strings(canary_module))
 
 
 def test_amount_parser_is_exact_and_fails_closed_on_ambiguity():
-    assert parse_portal_amount("5 000,00") == Decimal("5000.00")
+    assert parse_portal_amount("5 000,00") == Decimal("5000.00")
     assert parse_portal_amount("5.000,00") == Decimal("5000.00")
     assert parse_portal_amount("5,000.00") == Decimal("5000.00")
     assert parse_portal_amount("240") == Decimal("240")
     assert parse_portal_amount("240,00 DH") == Decimal("240.00")
     for ambiguous in ("5.000", "5,000", "", None, "abc", "1.2.3", "-5", "5000.001"):
         assert parse_portal_amount(ambiguous) is None
-
-
-def test_table_classification_matches_ids_and_catalog_labels_only():
-    plan = _writer_plan()
-    rows = [
-        {"rubrique_cell": "3", "MontantHT": "5000.00", "Taxe": "0.00"},
-        {"rubrique_cell": "MAIN D'OEUVRE CARROSSERIE", "MontantHT": "1 200,00", "Taxe": "240,00"},
-    ]
-    assert set(classify_table(rows, plan)) == {"3", "7"}
-    with pytest.raises(canary_module.CanaryAbort):
-        classify_table([{"rubrique_cell": "carrosserie", "MontantHT": "1", "Taxe": "0"}], plan)

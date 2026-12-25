@@ -66,6 +66,7 @@ import json
 import re
 import unicodedata
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from enum import Enum
 from typing import TYPE_CHECKING, Optional, Sequence
 from urllib.parse import urljoin
@@ -78,7 +79,7 @@ from mcma.portal.final_endpoints import is_permanently_blocked
 from mcma.portal.identity import ExpectedIdentity
 from mcma.portal.interception import hardened_context_options
 from mcma.portal.sinauto_contracts import (
-    MISSION_SEARCH_BODY_FIELDS, mission_read_contracts,
+    MISSION_SEARCH_BODY_FIELDS, SAVED_ROWS_ROUTE, mission_read_contracts,
     sinauto_allowed_host,
 )
 
@@ -356,6 +357,9 @@ class RequestFacts:
 class PolicyDecision:
     allow: bool
     redirect_to: Optional[str] = None
+    # Opaque to the route handler: handed back to the policy's optional
+    # note_status(token, status) once the admitted request was answered.
+    token: object = None
 
 
 class SinAutoMissionReadPolicy:
@@ -398,6 +402,12 @@ class SinAutoMissionReadPolicy:
     @property
     def violations(self) -> tuple[str, ...]:
         return tuple(self._violations)
+
+    @property
+    def index_loaded(self) -> bool:
+        """The verified index document has been admitted (step 5)."""
+        step = self._steps.get(ReadPhase.INDEX)
+        return self._phase is ReadPhase.INDEX and step is not None and step.used
 
     def record_violation(self, reason: str) -> None:
         self._violations.append(reason)
@@ -515,15 +525,21 @@ def _header(headers: object, name: str) -> Optional[str]:
     return None
 
 
-def _facts_of(request) -> RequestFacts:
+def _facts_of(request, main_frame=None) -> RequestFacts:
+    """`main_frame`, when given, is the one page's main frame: a request
+    from any other frame -- a popup's included -- is never main-frame."""
     headers = request.headers
     frame = request.frame
+    if main_frame is not None:
+        is_main = frame is not None and frame is main_frame
+    else:
+        is_main = frame is not None and frame.parent_frame is None
     return RequestFacts(
         url=request.url,
         method=request.method,
         resource_type=request.resource_type or "",
         is_navigation=bool(request.is_navigation_request()),
-        is_main_frame=frame is not None and frame.parent_frame is None,
+        is_main_frame=is_main,
         content_type=_header(headers, "content-type"),
         post_data=request.post_data,
         requested_with=_header(headers, "x-requested-with"),
@@ -537,10 +553,18 @@ async def _abort(route) -> None:
         pass
 
 
-def make_route_handler(policy: SinAutoMissionReadPolicy, origin: str):
+def make_route_handler(policy, origin: str, *, main_frame=None):
+    """The guard shared by the DRY_RUN reader and the supervised canary.
+
+    `policy` needs decide(facts) -> PolicyDecision, record_violation(reason)
+    and a settable redirect_verified; note_status(token, status) is
+    optional. `main_frame` is a callable returning the one page's main
+    frame (None: any top-level frame counts as main)."""
+    note_status = getattr(policy, "note_status", None)
+
     async def handler(route: "Route") -> None:
         try:
-            facts = _facts_of(route.request)
+            facts = _facts_of(route.request, main_frame() if main_frame is not None else None)
         except Exception:
             policy.record_violation("UNREADABLE_REQUEST")
             await _abort(route)
@@ -554,6 +578,8 @@ def make_route_handler(policy: SinAutoMissionReadPolicy, origin: str):
             # on its own, and no handler would see the hop.
             response = await route.fetch(max_redirects=0)
             status = response.status
+            if note_status is not None:
+                note_status(decision.token, status)
             if decision.redirect_to is not None:
                 location = _header(response.headers, "location")
                 if status == 302 and location and urljoin(facts.url, location) == origin + decision.redirect_to:
@@ -680,12 +706,19 @@ async def read_mission_identity(
             pass
 
 
-async def _read(context, policy: SinAutoMissionReadPolicy, origin: str, expected: ExpectedIdentity) -> None:
-    await context.route("**/*", make_route_handler(policy, origin))
-    await context.route_web_socket("**/*", _deny_websocket)
-    page = await context.new_page()
-    context.on("page", lambda _popup: policy.record_violation("POPUP"))
+@dataclass(frozen=True)
+class OpenedMission:
+    candidate: SinAutoCandidate
+    form_route: str
 
+
+async def open_verified_mission(page, policy, origin: str, expected: ExpectedIdentity) -> OpenedMission:
+    """Steps 1-5, shared by the DRY_RUN reader and the supervised canary:
+    the search page, the four-field search, exactly one fully matching
+    candidate, the verified two-ID open and the index page. `policy` is a
+    SinAutoMissionReadPolicy or a policy exposing the same lookup steps.
+    Raises IdentityNotConfirmed or a SinAutoReadFailed subclass; nothing
+    is ever written."""
     search_page_url = origin + policy.search_page_route
     _require_no_redirect(await page.goto(search_page_url), search_page_url)
 
@@ -702,6 +735,149 @@ async def _read(context, policy: SinAutoMissionReadPolicy, origin: str, expected
     _require_no_redirect(await page.goto(origin + open_route), origin + open_route)
     policy.begin_index()
     _require_no_redirect(await page.goto(origin + index_route), origin + index_route)
+    return OpenedMission(candidate, form_route)
+
+
+# The same four identity fields, read from the LIVE page once its own
+# script has loaded the mission form (the supervised canary's view; the
+# DRY_RUN reader parses the fragment inert instead).
+LIVE_FORM_JS = """(fields) => {
+    const counts = {}, values = {};
+    for (const [name, selector] of fields) {
+        const found = document.querySelectorAll(selector);
+        counts[name] = found.length;
+        if (found.length !== 1) { values[name] = null; continue; }
+        const el = found[0];
+        const tag = el.tagName.toLowerCase();
+        values[name] = (tag === 'input' || tag === 'select' || tag === 'textarea') ? el.value : el.textContent;
+    }
+    return {counts, values};
+}"""
+
+
+async def read_live_form(page) -> object:
+    return await page.evaluate(LIVE_FORM_JS, [[k, v] for k, v in FORM_FIELDS.items()])
+
+
+# --------------------------------------------------------------------- #
+# Saved repair rows (listeRapportDefDet)
+# --------------------------------------------------------------------- #
+
+SAVED_ROWS_JS = """async ([url, idMission]) => {
+    const body = new URLSearchParams();
+    body.append('IdMission', idMission);
+    const r = await fetch(url, {
+        method: 'POST',
+        credentials: 'same-origin',
+        redirect: 'follow',
+        headers: {
+            'X-Requested-With': 'XMLHttpRequest',
+            'Accept': 'application/json, text/javascript, */*; q=0.01',
+            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8'
+        },
+        body: body.toString()
+    });
+    return {status: r.status, redirected: r.redirected, url: r.url, text: await r.text()};
+}"""
+
+_API_AMOUNT = re.compile(r"^\d{1,12}(\.\d{1,4})?$")
+_RUBRIQUE_ID = re.compile(r"^[1-9][0-9]{0,2}$")
+
+
+class MalformedSavedRows(SinAutoReadFailed):
+    pass
+
+
+def parse_api_amount(value: object) -> Optional[Decimal]:
+    """An amount as listeRapportDefDet sends it: a plain non-negative
+    decimal string with at most four decimals ("1500.0000"; the captured
+    ".0000" reads as zero) or a non-negative int. Floats, signs,
+    separators and blanks are None -- never a guess."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return Decimal(value) if value >= 0 else None
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if text.startswith("."):
+        text = "0" + text  # the capture shows ".0000" for zero
+    if not _API_AMOUNT.match(text):
+        return None
+    try:
+        return Decimal(text)
+    except InvalidOperation:  # pragma: no cover - regex already bounds it
+        return None
+
+
+@dataclass(frozen=True)
+class SavedRow:
+    row_id: str
+    rubrique: str
+    ht: Decimal
+    taxe: Decimal
+    ttc: Decimal
+    vetuste: Decimal
+
+
+def _rubrique_of(value: object) -> Optional[str]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        value = str(value)
+    if isinstance(value, str) and _RUBRIQUE_ID.match(value.strip()):
+        return value.strip()
+    return None
+
+
+def parse_saved_rows(text: object) -> tuple[SavedRow, ...]:
+    """Every row must carry its own row id, an IdRubrique and readable
+    MontantHT, Taxe, MontantTTC and MontantVetuste. One unreadable row
+    makes the whole answer unreadable: reconciliation never skips."""
+    if not isinstance(text, str) or len(text) > _MAX_RESPONSE_CHARS:
+        raise MalformedSavedRows("saved rows answer is not a bounded text body")
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        raise MalformedSavedRows("saved rows answer is not JSON") from None
+    if not isinstance(payload, dict) or not isinstance(payload.get("aaData"), list):
+        raise MalformedSavedRows("saved rows answer has no aaData array")
+    rows = []
+    for raw in payload["aaData"]:
+        if not isinstance(raw, dict):
+            raise MalformedSavedRows("a saved row is not an object")
+        row_id = raw.get("IdRapportDefDet")
+        if isinstance(row_id, int) and not isinstance(row_id, bool):
+            row_id = str(row_id)
+        rubrique = _rubrique_of(raw.get("IdRubrique"))
+        ht, taxe, ttc, vetuste = (
+            parse_api_amount(raw.get(k)) for k in ("MontantHT", "Taxe", "MontantTTC", "MontantVetuste")
+        )
+        if (
+            not isinstance(row_id, str) or not row_id.strip() or rubrique is None
+            or ht is None or taxe is None or ttc is None or vetuste is None
+        ):
+            raise MalformedSavedRows("a saved row is incomplete")
+        rows.append(SavedRow(row_id.strip(), rubrique, ht, taxe, ttc, vetuste))
+    return tuple(rows)
+
+
+async def fetch_saved_rows(page, origin: str, id_mission: int) -> tuple[SavedRow, ...]:
+    """The mission's saved rows, read through the same exact read the page
+    uses. Redirects and non-200 answers fail the read."""
+    url = origin + SAVED_ROWS_ROUTE
+    result = _require_plain_200(await page.evaluate(SAVED_ROWS_JS, [url, str(int(id_mission))]), url)
+    return parse_saved_rows(result.get("text"))
+
+
+async def _read(context, policy: SinAutoMissionReadPolicy, origin: str, expected: ExpectedIdentity) -> None:
+    await context.route("**/*", make_route_handler(policy, origin))
+    await context.route_web_socket("**/*", _deny_websocket)
+    page = await context.new_page()
+    context.on("page", lambda _popup: policy.record_violation("POPUP"))
+
+    opened = await open_verified_mission(page, policy, origin, expected)
+    candidate, form_route = opened.candidate, opened.form_route
 
     policy.begin_form()
     form_url = origin + form_route

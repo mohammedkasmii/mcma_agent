@@ -5,8 +5,8 @@ MODE_NORMAL_GOLDEN_CANARY.md).
 
 Why a separate policy exists at all. Every agent-driven context elsewhere
 is exact-contract default-deny (mcma.portal.contracts.evaluate_request).
-The real SinAuto mission page cannot work under that: it loads its own
-jQuery/Select2/DataTables/calculation scripts, and the golden row save
+The real SinAuto mission page cannot work under that alone: it loads its
+own jQuery/Select2/DataTables/calculation scripts, and the golden row save
 (the 7th-column checkmark, 9a2c57c) fires an AJAX request whose path,
 method and body were never captured (LIVE_WRITE_EVIDENCE_MATRIX.md:
 UNCONFIRMED_NETWORK_DETAIL). The owner explicitly authorized this bounded
@@ -14,17 +14,31 @@ policy for the canary alone; it is never installed by the generic writer,
 DRY_RUN, login, PEC or notification paths, which keep their own guards
 unchanged.
 
-The policy, phase by phase (anything not listed is DENIED and recorded as
-a VIOLATION, which the canary turns into WRITE_ABORTED):
+The mission lookup is the DRY_RUN reader's, not a copy of it: while the
+canary is looking the mission up, every document and XHR is decided by an
+embedded mcma.portal.sinauto_mission_read.SinAutoMissionReadPolicy (the
+four-field search, one candidate, the two-ID open and its exact 302, the
+index), and the guard is that module's route handler, which fetches every
+admitted request itself with max_redirects=0. No redirect hop is ever
+followed by the browser: a 3xx anywhere is refused before the hop, except
+the one captured mission-open 302, which is verified and never followed.
 
-  ALWAYS       exact pinned host over https only; permanently blocked final
+The policy, phase by phase (anything not listed is DENIED and recorded as
+a VIOLATION, which the canary turns into WRITE_ABORTED or, before any
+mutation, IDENTITY_FAILED):
+
+  ALWAYS       the pinned host only (https on the production host; the
+               isolated browser test's loopback host over http); final
                endpoints and charge-split paths denied at every moment; no
                websocket, no sub-frame request, no popup, no other host.
-  SEARCH       the exact reviewed search-page document and search POST
-               (sinauto_contracts.identity_read_contracts), plus same-host
-               static GETs (script/stylesheet/image/font).
-  MISSION      the ONE exact mission document authorized for the single
-               search candidate, plus same-host static GETs. No XHR/fetch.
+  SEARCH       the lookup steps above, each exact and single-use, plus
+               same-host static GETs (script/stylesheet/image/font). Once
+               the verified index document is admitted, also the mission
+               page's own reads (below).
+  MISSION      the mission page's own reads for the ONE authorized
+               candidate -- the empty-body getMission form load and
+               listeRapportDefDet with IdMission equal to that candidate --
+               plus same-host static GETs. No other XHR/fetch.
   ROW_WINDOW   MISSION, plus same-host XHR/fetch from the top-level page,
                GET/POST only, non-navigation, non-multipart, at most
                ROW_WINDOW_MAX_REQUESTS requests and ROW_WINDOW_MAX_SECONDS
@@ -56,9 +70,21 @@ from typing import Callable, Optional, Sequence
 from urllib.parse import parse_qsl, urlsplit
 
 from mcma.portal.canonical import canonicalize_request
+from mcma.portal.capabilities import portal_origin
 from mcma.portal.contracts import Decision, RouteContract, evaluate_request
 from mcma.portal.final_endpoints import is_permanently_blocked
-from mcma.portal.sinauto_contracts import DEFAULT_SINAUTO_HOST
+from mcma.portal.sinauto_contracts import (
+    DEFAULT_SINAUTO_HOST,
+    mission_saved_rows_contract,
+    sinauto_allowed_host,
+)
+from mcma.portal.sinauto_mission_read import (
+    PolicyDecision,
+    RequestFacts,
+    SinAutoCandidate,
+    SinAutoMissionReadPolicy,
+    make_route_handler,
+)
 
 ROW_WINDOW_MAX_REQUESTS = 6
 ROW_WINDOW_MAX_SECONDS = 20.0
@@ -84,20 +110,6 @@ class CanaryPhase(Enum):
 class CanaryPolicyError(RuntimeError):
     """A phase transition the policy does not permit (programming error or
     an attempt to widen it out of order). Always fails closed."""
-
-
-@dataclass(frozen=True)
-class RequestFacts:
-    """What the policy needs to know about one request -- extracted from a
-    Playwright Request by the handler, constructible directly in tests."""
-
-    url: str
-    method: str
-    resource_type: str
-    is_navigation: bool
-    is_main_frame: bool
-    content_type: Optional[str] = None
-    body: Optional[str] = None
 
 
 @dataclass
@@ -197,9 +209,10 @@ def _names_hash(names: tuple) -> Optional[str]:
 class ModeNormalCanaryNetworkPolicy:
     """Phased decision engine. Transitions only ever move forward:
     SEARCH -> MISSION -> (ROW_WINDOW <-> MISSION)* -> REVIEW, and any phase
-    -> ABORTED (terminal). Satisfies ReadCapability's structural
-    `authorize_exact_mission_route` hook, so the production search/open
-    path (mcma.portal.capabilities.ReadCapability) is reused unchanged."""
+    -> ABORTED (terminal). While in SEARCH it is also the lookup policy the
+    shared open_verified_mission() drives: search_page_route, search_route,
+    begin_search(), authorize_candidate(), begin_index() and
+    redirect_verified are the embedded DRY_RUN policy's own."""
 
     def __init__(
         self,
@@ -210,14 +223,19 @@ class ModeNormalCanaryNetworkPolicy:
         max_window_requests: int = ROW_WINDOW_MAX_REQUESTS,
         max_window_seconds: float = ROW_WINDOW_MAX_SECONDS,
     ) -> None:
-        if host != DEFAULT_SINAUTO_HOST:
-            raise CanaryPolicyError("the canary policy is pinned to the production SinAuto host")
-        contracts = tuple(search_contracts)
-        if not contracts or any(c.capability != "read" or c.host != host for c in contracts):
-            raise CanaryPolicyError("search contracts must be reviewed read contracts for the pinned host")
+        try:
+            host = sinauto_allowed_host(host)
+            self._lookup = SinAutoMissionReadPolicy(host, search_contracts)
+        except ValueError as exc:
+            raise CanaryPolicyError(f"the canary policy refuses this host or these contracts: {exc}") from None
+        origin = urlsplit(portal_origin(host))
         self._host = host
-        self._search_contracts = contracts
-        self._mission_contract: Optional[RouteContract] = None
+        self._scheme = origin.scheme
+        self._hostname = (origin.hostname or "").lower()
+        self._port = origin.port
+        self._candidate: Optional[SinAutoCandidate] = None
+        self._form_route: Optional[str] = None
+        self._saved_rows_contract = mission_saved_rows_contract(host)
         self._phase = CanaryPhase.SEARCH
         self._clock = clock
         self._t0 = clock()
@@ -237,6 +255,10 @@ class ModeNormalCanaryNetworkPolicy:
         return self._phase
 
     @property
+    def host(self) -> str:
+        return self._host
+
+    @property
     def violations(self) -> tuple:
         return tuple(self._violations)
 
@@ -248,32 +270,73 @@ class ModeNormalCanaryNetworkPolicy:
     def has_violation(self) -> bool:
         return bool(self._violations)
 
+    @property
+    def candidate(self) -> Optional[SinAutoCandidate]:
+        return self._candidate
+
     def evidence(self) -> tuple:
         return tuple(r.as_dict() for r in self._evidence)
 
     def record_violation(self, reason: str) -> None:
-        """Out-of-band violations (popup, websocket, browser close)."""
+        """Out-of-band violations (popup, websocket, refused redirect,
+        route error)."""
         self._violations.append(reason)
         self._append(EvidenceRecord(
             phase=self._phase.value, row_index=self._window_row, method="-", path="-",
             resource_type="-", decision="VIOLATION", reason=reason, t_ms=self._elapsed_ms(),
         ))
 
-    # -- transitions -----------------------------------------------------
+    # -- the shared lookup (SEARCH only) ----------------------------------
 
-    def authorize_exact_mission_route(self, mission_route_contract: RouteContract, *, expected_route: str) -> None:
-        """Called by ReadCapability.open() for the ONE validated candidate."""
-        contract = mission_route_contract
-        if self._phase is not CanaryPhase.SEARCH or self._mission_contract is not None:
-            raise CanaryPolicyError("the mission route may be authorized once, from SEARCH only")
+    def _require_search(self) -> None:
+        if self._phase is not CanaryPhase.SEARCH:
+            raise CanaryPolicyError("the mission lookup runs in SEARCH only")
+
+    @property
+    def search_page_route(self) -> str:
+        return self._lookup.search_page_route
+
+    @property
+    def search_route(self) -> str:
+        return self._lookup.search_route
+
+    @property
+    def redirect_verified(self) -> bool:
+        return self._lookup.redirect_verified
+
+    @redirect_verified.setter
+    def redirect_verified(self, value: bool) -> None:
+        # Set by the shared route handler only when the captured 302 was
+        # exactly the one the embedded lookup expected.
+        self._lookup.redirect_verified = bool(value)
+
+    def begin_search(self) -> None:
+        self._require_search()
+        self._lookup.begin_search()
+
+    def authorize_candidate(self, candidate: SinAutoCandidate) -> tuple:
+        self._require_search()
+        routes = self._lookup.authorize_candidate(candidate)
+        self._candidate = candidate
+        self._form_route = routes[2]
+        return routes
+
+    def begin_index(self) -> None:
+        self._require_search()
+        self._lookup.begin_index()
+
+    def enter_mission(self) -> None:
+        """After the index page loaded and the live form confirmed the
+        identity. The lookup is closed for good."""
         if (
-            contract.host != self._host or contract.route != expected_route or contract.method != "GET"
-            or contract.capability != "read" or contract.body_fields or contract.query_fields
-            or is_permanently_blocked(contract.route)
+            self._phase is not CanaryPhase.SEARCH or self.has_violation
+            or not self._lookup.index_loaded or self._candidate is None
         ):
-            raise CanaryPolicyError("mission contract is not an exact read of the pinned host")
-        self._mission_contract = contract
+            raise CanaryPolicyError("MISSION may be entered only from a clean, completed lookup")
+        self._lookup.close()
         self._phase = CanaryPhase.MISSION
+
+    # -- transitions -----------------------------------------------------
 
     def open_row_window(self, row_index: int) -> None:
         if self._phase is not CanaryPhase.MISSION:
@@ -298,14 +361,18 @@ class ModeNormalCanaryNetworkPolicy:
     def abort(self) -> None:
         self._phase = CanaryPhase.ABORTED
         self._window_row = None
+        self._lookup.close()
 
     # -- the decision ----------------------------------------------------
 
-    def decide(self, facts: RequestFacts) -> bool:
-        """True = allow. Every denial is recorded; every denial outside
+    def decide(self, facts: RequestFacts) -> PolicyDecision:
+        """Never raises. Every denial is recorded; every denial outside
         REVIEW/ABORTED is also a violation."""
-        allowed, reason, path = self._evaluate(facts)
-        names = body_field_names(facts.content_type, facts.body) if facts.body else ()
+        try:
+            allowed, reason, path, redirect_to = self._evaluate(facts)
+        except Exception:
+            allowed, reason, path, redirect_to = False, "POLICY_ERROR", "", None
+        names = body_field_names(facts.content_type, facts.post_data) if facts.post_data else ()
         method = facts.method.upper() if _METHOD_RE.match((facts.method or "").upper()) else "{v}"
         resource_type = facts.resource_type if _SAFE_SEGMENT.match(facts.resource_type or "") else "{v}"
         record = EvidenceRecord(
@@ -318,96 +385,134 @@ class ModeNormalCanaryNetworkPolicy:
         if not allowed and self._phase not in (CanaryPhase.REVIEW, CanaryPhase.ABORTED):
             self._violations.append(reason)
         self._last_record = record
-        return allowed
+        return PolicyDecision(allowed, redirect_to if allowed else None, record)
 
     def _evaluate(self, facts: RequestFacts) -> tuple:
         try:
             parsed = urlsplit(facts.url)
-        except ValueError:
-            return False, "UNPARSEABLE_URL", ""
-        raw_path = parsed.path or "/"
-        if parsed.scheme != "https":
-            return False, "NOT_HTTPS", raw_path
-        if parsed.username is not None or parsed.password is not None:
-            return False, "USERINFO", raw_path
-        try:
             port = parsed.port
         except ValueError:
-            return False, "BAD_PORT", raw_path
-        if (parsed.hostname or "").lower() != self._host or port not in (None, 443):
-            return False, "CROSS_ORIGIN", raw_path
+            return False, "UNPARSEABLE_URL", "", None
+        raw_path = parsed.path or "/"
+        if parsed.scheme != self._scheme:
+            return False, "SCHEME", raw_path, None
+        if parsed.username is not None or parsed.password is not None:
+            return False, "USERINFO", raw_path, None
+        default_port = 443 if self._scheme == "https" else 80
+        if (
+            (parsed.hostname or "").lower() != self._hostname
+            or (port or default_port) != (self._port or default_port)
+        ):
+            return False, "CROSS_ORIGIN", raw_path, None
         # Path-only canonicalization (query and body are judged separately
         # below), so the blocklist sees the same canonical path the rest of
         # the portal layer does.
         canonical = canonicalize_request(
-            raw_url=f"https://{self._host}{raw_path}", raw_method="GET",
+            raw_url=f"{self._scheme}://{self._host}{raw_path}", raw_method="GET",
             raw_content_type=None, raw_body=None,
         )
         if canonical is None:
-            return False, "UNCANONICAL_PATH", raw_path
+            return False, "UNCANONICAL_PATH", raw_path, None
         path = canonical.path
         if is_permanently_blocked(path):
-            return False, "FINAL_ENDPOINT", path
+            return False, "FINAL_ENDPOINT", path, None
         if any(marker in path.lower() for marker in _CHARGE_SPLIT_PATH_MARKERS):
-            return False, "CHARGE_SPLIT", path
+            return False, "CHARGE_SPLIT", path, None
         if self._phase is CanaryPhase.ABORTED:
-            return False, "ABORTED", path
+            return False, "ABORTED", path, None
         if not facts.is_main_frame:
-            return False, "SUB_FRAME", path
+            return False, "SUB_FRAME", path, None
         method = (facts.method or "").upper()
 
         # Same-host static resources: allowed in every live phase.
         if (
             method == "GET" and facts.resource_type in STATIC_RESOURCE_TYPES
-            and not facts.is_navigation and not facts.body
+            and not facts.is_navigation and not facts.post_data
         ):
-            return True, "STATIC", path
+            return True, "STATIC", path, None
         if self._phase is CanaryPhase.REVIEW:
-            return False, "REVIEW_ONLY_STATIC", path
+            return False, "REVIEW_ONLY_STATIC", path, None
 
-        # Exact reviewed contracts (search page/search POST, then the one
-        # mission document) -- matched by the existing exact evaluator.
-        exact = self._exact_contracts()
-        full = canonicalize_request(
-            raw_url=facts.url, raw_method=method, raw_content_type=facts.content_type,
-            raw_body=facts.body,
+        mission_page_live = self._phase in (CanaryPhase.MISSION, CanaryPhase.ROW_WINDOW) or (
+            self._phase is CanaryPhase.SEARCH and self._lookup.index_loaded
         )
-        if full is not None and evaluate_request(full, exact, self._host) is Decision.ALLOW:
-            if facts.is_navigation and facts.resource_type != "document":
-                return False, "UNEXPECTED_NAVIGATION", path
-            return True, "EXACT_CONTRACT", path
+        if mission_page_live:
+            reason = self._mission_read(facts, method)
+            if reason is not None:
+                return True, reason, path, None
+
+        if self._phase is CanaryPhase.SEARCH:
+            decision = self._lookup.decide(facts)
+            if decision.allow:
+                return True, "LOOKUP_STEP", path, decision.redirect_to
+            if facts.is_navigation or facts.resource_type == "document":
+                return False, "UNEXPECTED_NAVIGATION", path, None
+            return False, "UNEXPECTED_REQUEST", path, None
 
         if self._phase is CanaryPhase.ROW_WINDOW:
-            return self._evaluate_window(facts, method, path)
+            allowed, reason = self._evaluate_window(facts, method)
+            return allowed, reason, path, None
         if facts.is_navigation or facts.resource_type == "document":
-            return False, "UNEXPECTED_NAVIGATION", path
+            return False, "UNEXPECTED_NAVIGATION", path, None
         if facts.resource_type in WINDOW_RESOURCE_TYPES:
-            return False, "XHR_OUTSIDE_WINDOW", path
-        return False, "UNEXPECTED_REQUEST", path
+            return False, "XHR_OUTSIDE_WINDOW", path, None
+        return False, "UNEXPECTED_REQUEST", path, None
 
-    def _evaluate_window(self, facts: RequestFacts, method: str, path: str) -> tuple:
+    def _mission_read(self, facts: RequestFacts, method: str) -> Optional[str]:
+        """The mission page's own reads for the one authorized candidate.
+        Either may run several times (the page reloads its table after
+        every save); neither is a write."""
+        if (
+            self._candidate is None or facts.is_navigation
+            or facts.resource_type not in WINDOW_RESOURCE_TYPES or method != "POST"
+        ):
+            return None
+        try:
+            parsed = urlsplit(facts.url)
+        except ValueError:
+            return None
+        if parsed.query:
+            return None
+        ctype = (facts.content_type or "").split(";")[0].strip().lower()
+        # getMission: the captured empty-body form load. A page that labels
+        # its empty POST as a form is still sending nothing.
+        if (
+            parsed.path == self._form_route and not facts.post_data
+            and ctype in ("", "application/x-www-form-urlencoded")
+            and facts.requested_with == "XMLHttpRequest"
+        ):
+            return "MISSION_FORM_READ"
+        # listeRapportDefDet: exactly IdMission, equal to this candidate's.
+        canonical = canonicalize_request(
+            raw_url=facts.url, raw_method=method, raw_content_type=facts.content_type,
+            raw_body=facts.post_data,
+        )
+        if canonical is None or evaluate_request(canonical, (self._saved_rows_contract,), self._host) is not Decision.ALLOW:
+            return None
+        try:
+            fields = parse_qsl(facts.post_data or "", keep_blank_values=True, strict_parsing=True)
+        except ValueError:
+            return None
+        if fields != [("IdMission", str(self._candidate.id_mission))]:
+            return None
+        return "MISSION_SAVED_ROWS_READ"
+
+    def _evaluate_window(self, facts: RequestFacts, method: str) -> tuple:
         if facts.is_navigation or facts.resource_type == "document":
-            return False, "UNEXPECTED_NAVIGATION", path
+            return False, "UNEXPECTED_NAVIGATION"
         if facts.resource_type not in WINDOW_RESOURCE_TYPES:
-            return False, "WINDOW_NON_XHR", path
+            return False, "WINDOW_NON_XHR"
         if method not in WINDOW_METHODS:
-            return False, "WINDOW_METHOD", path
+            return False, "WINDOW_METHOD"
         ctype = (facts.content_type or "").split(";")[0].strip().lower()
         if ctype.startswith("multipart/"):
-            return False, "WINDOW_UPLOAD", path
+            return False, "WINDOW_UPLOAD"
         if self._clock() - self._window_opened_at > self._max_window_seconds:
-            return False, "WINDOW_EXPIRED", path
+            return False, "WINDOW_EXPIRED"
         if self._window_count >= self._max_window_requests:
-            return False, "WINDOW_CAP", path
+            return False, "WINDOW_CAP"
         self._window_count += 1
-        return True, "ROW_WINDOW", path
-
-    def _exact_contracts(self) -> tuple:
-        if self._phase is CanaryPhase.SEARCH:
-            return self._search_contracts
-        if self._mission_contract is not None:
-            return (self._mission_contract,)
-        return ()
+        return True, "ROW_WINDOW"
 
     # -- evidence bookkeeping ---------------------------------------------
 
@@ -418,8 +523,8 @@ class ModeNormalCanaryNetworkPolicy:
         if len(self._evidence) < MAX_EVIDENCE_RECORDS:
             self._evidence.append(record)
 
-    def note_status(self, record: Optional[EvidenceRecord], status: object) -> None:
-        if record is not None and isinstance(status, int) and not isinstance(status, bool):
+    def note_status(self, record: object, status: object) -> None:
+        if isinstance(record, EvidenceRecord) and isinstance(status, int) and not isinstance(status, bool):
             record.status = status
 
 
@@ -427,70 +532,18 @@ class ModeNormalCanaryNetworkPolicy:
 # Playwright adapter (structural; no playwright import at module load)
 # --------------------------------------------------------------------- #
 
-_ABORT_CODE = "blockedbyclient"
-
-
-def _facts_from_request(request, main_frame) -> RequestFacts:
-    try:
-        frame = request.frame
-        is_main = frame is main_frame
-    except Exception:
-        is_main = False  # service-worker or detached request -> never main frame
-    content_type = None
-    try:
-        for key, value in (request.headers or {}).items():
-            if key.lower() == "content-type":
-                content_type = value
-                break
-    except Exception:
-        content_type = None
-    try:
-        body = request.post_data
-    except Exception:
-        body = "{binary}"
-    return RequestFacts(
-        url=request.url, method=request.method, resource_type=request.resource_type,
-        is_navigation=bool(request.is_navigation_request()), is_main_frame=is_main,
-        content_type=content_type, body=body,
-    )
-
 
 async def install_canary_guard(context, policy: ModeNormalCanaryNetworkPolicy, main_page) -> None:
-    """Installs the canary route handler, websocket denial, popup refusal and
-    response-status bookkeeping on `context`. Must run BEFORE the first
-    navigation. On any installation failure the context is closed."""
-    records: dict = {}
-
-    async def handler(route) -> None:
-        request = route.request
-        try:
-            facts = _facts_from_request(request, main_page.main_frame)
-            allowed = policy.decide(facts)
-            records[id(request)] = policy.last_record
-        except Exception:
-            allowed = False
-            policy.record_violation("HANDLER_ERROR")
-        try:
-            if allowed:
-                await route.continue_()
-            else:
-                await route.abort(_ABORT_CODE)
-        except Exception:
-            try:
-                await route.abort(_ABORT_CODE)
-            except Exception:
-                pass
+    """Installs the shared route handler (mcma.portal.sinauto_mission_read:
+    every admitted request fetched by the guard with max_redirects=0, never
+    continued), websocket denial and popup refusal on `context`. Must run
+    BEFORE the first navigation. On any installation failure the context
+    is closed."""
 
     async def deny_websocket(ws_route) -> None:
         policy.record_violation("WEBSOCKET")
         try:
             await ws_route.close()
-        except Exception:
-            pass
-
-    def on_response(response) -> None:
-        try:
-            policy.note_status(records.get(id(response.request)), response.status)
         except Exception:
             pass
 
@@ -505,9 +558,9 @@ async def install_canary_guard(context, policy: ModeNormalCanaryNetworkPolicy, m
             pass
 
     try:
+        handler = make_route_handler(policy, portal_origin(policy.host), main_frame=lambda: main_page.main_frame)
         await context.route("**/*", handler)
         await context.route_web_socket("**/*", deny_websocket)
-        context.on("response", on_response)
         context.on("page", on_page)
     except Exception:
         try:

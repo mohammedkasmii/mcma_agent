@@ -1,0 +1,407 @@
+"""Real Chromium, real Playwright routing, the REAL golden driver: the
+supervised Mode Normal canary fills a complete mission against a loopback
+fixture portal, and a wrong or ambiguous mission causes zero writes.
+
+Two plain HTTP servers run on loopback for each test:
+
+  * the PORTAL replays the captured MCMA flow (search page, four-field
+    search, two-ID open with its 302 and selection cookie, index) and
+    serves a working mission page: its own script loads the form
+    (getMission) and the saved rows (listeRapportDefDet), Ajouter adds an
+    editing row, the 7th-column checkmark saves it over XHR and reloads
+    the table, and the four golden calculation functions exist. Every save
+    the portal receives is a WRITE and is counted;
+  * the TRAP is a foreign destination; it must receive zero requests.
+
+The canary runs through _run_canary with the portal's loopback host (the
+reviewed loopback rule of sinauto_allowed_host); the production entry
+point takes no host and always targets the real portal. The browser is
+requested VISIBLE (headless=False) exactly as in production; under the
+isolation runner it is shown on a virtual display.
+
+Marked like every other real-browser test: it runs only inside the
+verified loopback-only isolation (ci/run_tests_in_netns.sh) and is
+deselected locally by -m "not egress_proof". All data is synthetic."""
+
+from __future__ import annotations
+
+import asyncio
+import html
+import json
+import os
+import threading
+import time
+from contextlib import asynccontextmanager
+from decimal import Decimal
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qsl, urlsplit
+
+import pytest
+
+from mcma.core.money import Money
+from mcma.domain.enums import FormFieldSelector, RepairWorkflow
+from mcma.domain.values import (
+    ClaimReference,
+    FormFieldIntent,
+    IdSinistre,
+    MissionReference,
+    RegistrationPlate,
+    RubriqueId,
+)
+from mcma.portal.browser import launch_browser
+from mcma.portal.identity import ExpectedIdentity
+from mcma.portal.mode_normal_canary import _run_canary
+from mcma.portal.mode_normal_live import ModeNormalLiveDriver
+from mcma.portal.writer import PortalRowIntent, WriterPlanData, require_mcma_writer_account
+
+pytestmark = [pytest.mark.egress_proof, pytest.mark.requires_egress_isolation]
+
+BASE = "/SinAuto_MCMA/expertise"
+SEARCH_PAGE = f"{BASE}/frontexpert"
+SEARCH = f"{BASE}/FrontExpert/listeMissions"
+INDEX = f"{BASE}/gestionExpert/index"
+ROWS = f"{BASE}/gestionExpert/listeRapportDefDet"
+SAVE = f"{BASE}/gestionExpert/fixtureSaveRow"  # a fixture path; the canary never names it
+SCRIPT = "/SinAuto_MCMA/js/gestionExpert.js"
+ID_SINISTRE, ID_MISSION = "4810275", "5193346"
+OPEN = f"{BASE}/gestionExpert/getSinistre/idSinistre/{ID_SINISTRE}/idMission/{ID_MISSION}/rubrique/gestionExpert-index"
+FORM = f"{BASE}/gestionExpert/getMission/idMission/{ID_MISSION}"
+DOSSIER_PLATE, PORTAL_PLATE = "11111-A-1", "11111-A-01"
+MISSION_REF, CLAIM_REF = "MCMTEST00001", "SIN-TEST-0001"
+PLAN = [("3", "5000.00", "0"), ("7", "1200.00", "240.00"), ("12", "600.00", "120.00"), ("16", "840.00", "0")]
+
+
+def _row(**overrides) -> dict:
+    row = {"IdSinistre": ID_SINISTRE, "IdMission": ID_MISSION, "ReferenceCie": CLAIM_REF,
+           "ReferenceMission": MISSION_REF + "   ", "Matricule": PORTAL_PLATE}
+    row.update(overrides)
+    return row
+
+
+DECOYS = [_row(IdSinistre="4810001", IdMission="5190001", ReferenceCie="SIN-TEST-0777",
+               ReferenceMission="MCMTEST00777", Matricule="11111-B-01")]
+
+PAGE_JS = r"""
+(function () {
+  var M = null;  // read once the body exists (this script runs in <head>)
+  var G = '/SinAuto_MCMA/expertise/gestionExpert/';
+  var DATA = [];
+  function xhr(method, url, body, done) {
+    var x = new XMLHttpRequest();
+    x.open(method, url, true);
+    x.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+    if (body !== null) x.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');
+    x.onload = function () { done(x.status, x.responseText); };
+    x.send(body);
+  }
+  function render() {
+    var tb = document.querySelector('#RapportDetTable tbody');
+    tb.innerHTML = '';
+    DATA.forEach(function (r) {
+      var tr = document.createElement('tr');
+      [r.LibRubrique, r.MontantHT, r.Taxe, r.MontantTTC, r.TauxVetuste, r.MontantVetuste, ''].forEach(function (v) {
+        var td = document.createElement('td'); td.textContent = v; tr.appendChild(td);
+      });
+      tb.appendChild(tr);
+    });
+  }
+  function loadTable() {
+    xhr('POST', G + 'listeRapportDefDet', 'IdMission=' + encodeURIComponent(M), function (s, t) {
+      if (s === 200) { DATA = JSON.parse(t).aaData; render(); }
+    });
+  }
+  function saveRow(tr) {
+    var rub = tr.querySelector('#IdRubrique');
+    if (!rub) return;
+    var body = 'IdMission=' + encodeURIComponent(M) + '&IdRubrique=' + encodeURIComponent(rub.value) +
+      '&MontantHT=' + encodeURIComponent(tr.querySelector('#MontantHT').value) +
+      '&Taxe=' + encodeURIComponent(tr.querySelector('#Taxe').value || '0');
+    tr.innerHTML = '<td>...</td><td></td><td></td><td></td><td></td><td></td><td></td>';
+    xhr('POST', G + 'fixtureSaveRow', body, function () { loadTable(); });
+  }
+  function addRow() {
+    if (document.getElementById('MontantHT')) return;
+    var opts = '<option value=""></option>';
+    for (var i = 1; i <= 28; i++) opts += '<option value="' + i + '">R' + i + '</option>';
+    var tr = document.createElement('tr');
+    tr.innerHTML = '<td><select id="IdRubrique">' + opts + '</select></td><td><input id="MontantHT"></td>' +
+      '<td><input id="Taxe"></td><td></td><td></td><td></td><td><a href="#" class="save">OK</a></td>';
+    tr.querySelector('a.save').addEventListener('click', function (e) { e.preventDefault(); saveRow(tr); });
+    var tb = document.querySelector('#RapportDetTable tbody');
+    tb.insertBefore(tr, tb.firstChild);
+  }
+  window.CalculerMontantDommage = function () {};
+  window.CalculerMntArrete = function () {};
+  window.CalculerMontantVetuste = function () {};
+  window.CalculerMontantTTC = function () {
+    var ht = 0, tva = 0;
+    DATA.forEach(function (r) { ht += parseFloat(r.MontantHT); tva += parseFloat(r.Taxe); });
+    document.getElementById('MontantReparation').value = ht.toFixed(2);
+    document.getElementById('MontantTVA').value = tva.toFixed(2);
+    document.getElementById('MontantTTC').value = (ht + tva).toFixed(2);
+  };
+  document.addEventListener('DOMContentLoaded', function () {
+    M = document.body.getAttribute('data-mission');
+    xhr('POST', G + 'getMission/idMission/' + encodeURIComponent(M), null, function (s, t) {
+      if (s !== 200) return;
+      document.getElementById('mission').innerHTML = t;
+      document.getElementById('VehRepareI').addEventListener('change', function () {
+        document.getElementById('tableRapportDet').style.display = this.checked ? '' : 'none';
+      });
+      document.querySelector('a.btn-success').addEventListener('click', function (e) { e.preventDefault(); addRow(); });
+      loadTable();
+    });
+  });
+})();
+"""
+
+
+def _fragment(values: dict) -> str:
+    v = {k: html.escape(str(x), quote=True) for k, x in values.items()}
+    return (
+        f'<input id="IdSinistre__I" value="{v["id_sinistre"]}">'
+        f'<input id="IdMission" type="hidden" value="{v["id_mission"]}">'
+        f'<input id="ReferenceMission__S" value="{v["reference_mission"]}">'
+        f'<input id="MatriculeVeh" value="{v["matricule"]}">'
+        '<input id="ReferenceDossier" value="">'
+        '<label><input type="checkbox" id="VehRepareI"> Vehicule repare</label>'
+        '<input id="Kilometrage" value=""><input id="MontantReparation" readonly>'
+        '<input id="MontantTVA" readonly><input id="MontantTTC" readonly>'
+        '<a href="#" class="btn btn-success">Ajouter +</a>'
+        '<div id="tableRapportDet" style="display:none"><table id="RapportDetTable" class="dataTable">'
+        '<thead><tr><th>Rubrique</th><th>HT</th><th>Taxe</th><th>TTC</th><th>Taux</th><th>Vet</th><th></th></tr>'
+        '</thead><tbody></tbody></table></div>'
+    )
+
+
+class _Server:
+    def __init__(self) -> None:
+        self.log: list = []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _serve(self):
+                length = int(self.headers.get("content-length") or 0)
+                body = self.rfile.read(length).decode("utf-8") if length else ""
+                path = urlsplit(self.path).path
+                outer.log.append((self.command, path))
+                status, headers, payload = outer.answer(self.command, path, self.headers, body)
+                data = payload.encode("utf-8")
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = _serve
+            do_POST = _serve
+
+            def log_message(self, format, *args):  # noqa: A002 - BaseHTTPRequestHandler's name
+                pass
+
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.host = f"127.0.0.1:{self._httpd.server_address[1]}"
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+
+    def answer(self, method, path, headers, body) -> tuple:
+        return 404, {"Content-Type": "text/plain"}, "not found"
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._httpd.shutdown()
+        self._httpd.server_close()
+
+
+class _Portal(_Server):
+    def __init__(self) -> None:
+        super().__init__()
+        self.search_rows = [_row(), *DECOYS]
+        self.form = {"id_sinistre": ID_SINISTRE, "id_mission": ID_MISSION,
+                     "reference_mission": MISSION_REF + "  ", "matricule": PORTAL_PLATE}
+        self.saved: list = []
+        self.store_override: dict = {}
+        self.overrides: dict = {}
+        self._next = 900
+
+    def writes(self) -> list:
+        return [entry for entry in self.log if entry == ("POST", SAVE)]
+
+    def answer(self, method, path, headers, body) -> tuple:
+        html_ct = {"Content-Type": "text/html; charset=UTF-8"}
+        xrw = headers.get("X-Requested-With") == "XMLHttpRequest"
+        if (method, path) in self.overrides:
+            return self.overrides[(method, path)]
+        if (method, path) == ("GET", SEARCH_PAGE):
+            return 200, html_ct, "<html><body>FrontExpert</body></html>"
+        if (method, path) == ("POST", SEARCH):
+            fields = dict(parse_qsl(body, keep_blank_values=True))
+            if not xrw or set(fields) != {"ReferenceCie", "TypeMission", "Modereparation", "Matricule"}:
+                return 400, {}, "bad search"
+            return 200, html_ct, json.dumps({"sEcho": 1, "aaData": self.search_rows})
+        if (method, path) == ("GET", OPEN):
+            return 302, {"Location": INDEX, "Set-Cookie": f"SEL={ID_MISSION}; Path=/"}, ""
+        if (method, path) == ("GET", INDEX):
+            if f"SEL={ID_MISSION}" not in (headers.get("Cookie") or ""):
+                return 403, {}, "no selection"
+            return 200, html_ct, (f'<!doctype html><html><head><script src="{SCRIPT}"></script></head>'
+                                  f'<body data-mission="{ID_MISSION}"><div id="mission"></div></body></html>')
+        if (method, path) == ("GET", SCRIPT):
+            return 200, {"Content-Type": "application/javascript"}, PAGE_JS
+        if (method, path) == ("POST", FORM):
+            if not xrw or body:
+                return 400, {}, "bad form load"
+            return 200, html_ct, _fragment(self.form)
+        if (method, path) == ("POST", ROWS):
+            if dict(parse_qsl(body)) != {"IdMission": ID_MISSION}:
+                return 400, {}, "bad rows read"
+            return 200, html_ct, json.dumps({"aaData": self.saved})
+        if (method, path) == ("POST", SAVE):
+            fields = dict(parse_qsl(body))
+            ht, taxe = Decimal(fields["MontantHT"]), Decimal(fields.get("Taxe") or "0")
+            row = {"IdRapportDefDet": str(self._next), "IdRubrique": fields["IdRubrique"],
+                   "LibRubrique": f"LIB {fields['IdRubrique']}", "MontantHT": f"{ht:.4f}", "Taxe": f"{taxe:.4f}",
+                   "MontantTTC": f"{ht + taxe:.4f}", "TauxVetuste": ".0000", "MontantVetuste": ".0000"}
+            row.update(self.store_override.get(fields["IdRubrique"], {}))
+            self.saved.append(row)
+            self._next += 1
+            return 200, {"Content-Type": "application/json"}, '{"result":"OK"}'
+        return super().answer(method, path, headers, body)
+
+
+class _Permit:
+    account_id = "acct-mcma-oujda"
+
+    async def assert_valid(self):
+        return None
+
+
+def _plan(form_fields=()) -> WriterPlanData:
+    return WriterPlanData(
+        repair_workflow=RepairWorkflow.MODE_NORMAL,
+        row_intents=tuple(
+            PortalRowIntent(RubriqueId(r), Money(Decimal(h)), Money(Decimal(t)), Money(Decimal("0")))
+            for r, h, t in PLAN
+        ),
+        form_field_intents=tuple(form_fields),
+    )
+
+
+def _expected() -> ExpectedIdentity:
+    return ExpectedIdentity(
+        registration=RegistrationPlate(DOSSIER_PLATE), id_sinistre=IdSinistre(ID_SINISTRE),
+        mission_reference=MissionReference(MISSION_REF), claim_reference=ClaimReference(CLAIM_REF),
+    )
+
+
+def _canary(portal: _Portal) -> tuple:
+    """Runs the canary; returns (outcome, evidence, requested headless flags)."""
+    requested: list = []
+    browsers: list = []
+
+    @asynccontextmanager
+    async def launcher(*, headless):
+        requested.append(headless)
+        # Visible exactly as requested when a display exists (the isolation
+        # runner provides a virtual one); otherwise the same Chromium headless.
+        async with launch_browser(headless=headless if os.environ.get("DISPLAY") else True) as browser:
+            browsers.append(browser)
+            yield browser
+
+    async def on_ready():
+        for context in list(browsers[0].contexts):  # the employee closes the reviewed window
+            await context.close()
+
+    evidence: list = []
+    field = FormFieldIntent(FormFieldSelector.KILOMETRAGE, "85000",
+                            (RepairWorkflow.MODE_NORMAL, RepairWorkflow.GARAGE_CONVENTIONNE))
+
+    async def go():
+        return await asyncio.wait_for(_run_canary(
+            {"cookies": [], "origins": []}, host=portal.host, expected_identity=_expected(),
+            writer_plan=_plan((field,)),
+            writer_account=require_mcma_writer_account("acct-mcma-oujda", entity="MCMA", active=True),
+            permit=_Permit(), on_ready_for_review=on_ready, on_phase=lambda phase: None,
+            on_evidence=evidence.append, launcher=launcher, driver_factory=ModeNormalLiveDriver,
+            abort_hold_seconds=0.5, readback_attempts=10, readback_interval_ms=200, clock=time.monotonic,
+        ), timeout=180)
+
+    outcome = asyncio.run(go())
+    return outcome, evidence[-1], requested
+
+
+def _paths(server) -> list:
+    return list(server.log)
+
+
+def _why(evidence: dict, portal: "_Portal") -> str:
+    """Safe diagnostics for a failed assertion: the guard's non-ALLOW
+    decisions and what the fixture portal received."""
+    denied = [(r["phase"], r["decision"], r["reason"], r["method"], r["path"], r["resource_type"])
+              for r in evidence["records"] if r["decision"] != "ALLOW"]
+    return f"reason={evidence['reason']} denied={denied} received={portal.log}"
+
+
+def test_the_complete_fill_reaches_review_with_every_row_saved_exactly():
+    with _Portal() as portal:
+        outcome, evidence, requested = _canary(portal)
+    assert outcome == "READY_FOR_HUMAN_REVIEW", _why(evidence, portal)
+    assert requested == [False]  # the visible browser
+    assert evidence["rows_written"] == 4
+    assert len(portal.writes()) == 4
+    assert [(r["IdRubrique"], Decimal(r["MontantHT"]), Decimal(r["Taxe"])) for r in portal.saved] == [
+        (r, Decimal(h), Decimal(t)) for r, h, t in PLAN
+    ]
+    # the DRY_RUN lookup, step for step, before the mission page
+    assert _paths(portal)[:4] == [("GET", SEARCH_PAGE), ("POST", SEARCH), ("GET", OPEN), ("GET", INDEX)]
+    window = [r for r in evidence["records"] if r["reason"] == "ROW_WINDOW"]
+    assert [r["row_index"] for r in window] == [0, 1, 2, 3]
+    assert all(r["path"] == SAVE and r["status"] == 200 for r in window)
+
+
+def _ambiguous(portal):
+    portal.search_rows.append(_row(IdSinistre="4810999", IdMission="5199999"))
+
+
+@pytest.mark.parametrize("configure,reason", [
+    (_ambiguous, "AMBIGUOUS_CANDIDATES"),
+    (lambda portal: portal.search_rows.clear(), "NO_MATCHING_CANDIDATE"),
+    (lambda portal: portal.form.update({"id_mission": "5199999"}), "FORM_MISSION_MISMATCH"),
+    (lambda portal: portal.form.update({"matricule": "22222-B-2"}), "FORM_PLATE_MISMATCH"),
+    (lambda portal: portal.form.update({"reference_mission": "MCMTEST00999"}), "FORM_MISSION_REFERENCE_MISMATCH"),
+], ids=["ambiguous", "no-match", "wrong-mission-id", "wrong-plate", "wrong-reference"])
+def test_a_wrong_or_ambiguous_mission_causes_zero_writes(configure, reason):
+    with _Portal() as portal:
+        configure(portal)
+        outcome, evidence, _ = _canary(portal)
+    assert outcome == "IDENTITY_FAILED", _why(evidence, portal)
+    assert evidence["reason"] == reason, _why(evidence, portal)
+    assert evidence["rows_written"] == 0
+    assert portal.writes() == []
+    assert not [r for r in evidence["records"] if r["reason"] == "ROW_WINDOW"]
+    if reason in ("AMBIGUOUS_CANDIDATES", "NO_MATCHING_CANDIDATE"):
+        assert _paths(portal) == [("GET", SEARCH_PAGE), ("POST", SEARCH)]  # no mission was ever opened
+
+
+def test_an_unexpected_open_redirect_reaches_no_destination_and_writes_nothing():
+    with _Server() as trap:
+        with _Portal() as portal:
+            portal.overrides[("GET", OPEN)] = (302, {"Location": f"http://{trap.host}/SinAuto_MCMA/login"}, "")
+            outcome, evidence, _ = _canary(portal)
+    assert outcome == "WRITE_ABORTED"
+    assert evidence["reason"] == "UNEXPECTED_REDIRECT"
+    assert trap.log == []
+    assert portal.writes() == []
+    assert _paths(portal)[-1] == ("GET", OPEN)
+
+
+def test_a_saved_amount_that_differs_from_the_plan_stops_the_fill():
+    with _Portal() as portal:
+        portal.store_override["7"] = {"MontantHT": "1300.0000", "MontantTTC": "1540.0000"}
+        outcome, evidence, _ = _canary(portal)
+    assert outcome == "WRITE_ABORTED", _why(evidence, portal)
+    assert evidence["reason"] == "READBACK_SAVED_ROW_MISMATCH", _why(evidence, portal)
+    assert len(portal.writes()) == 2  # rubrique 3, then 7 -- nothing after the mismatch

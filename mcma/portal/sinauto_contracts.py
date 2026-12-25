@@ -258,6 +258,25 @@ def mission_read_contracts(
     )
 
 
+# The mission's saved repair rows (LIVE_WRITE_EVIDENCE_MATRIX.md, same
+# capture): POST .../gestionExpert/listeRapportDefDet with the single form
+# field IdMission answers 200 JSON {"aaData": [...]}, each row carrying its
+# own IdRapportDefDet and IdRubrique plus MontantHT, Taxe, MontantTTC,
+# TauxVetuste and MontantVetuste. It is what the page's #RapportDetTable
+# loads and reloads after every row save -- a read, never a write.
+SAVED_ROWS_ROUTE = f"{MCMA_BASE}/expertise/gestionExpert/listeRapportDefDet"
+SAVED_ROWS_OPERATION = "mission_saved_rows"
+SAVED_ROWS_BODY_FIELDS: tuple[str, ...] = ("IdMission",)
+
+
+def mission_saved_rows_contract(host: str) -> RouteContract:
+    """Field names only; the IdMission value is checked by whoever admits
+    the request against the one authorized candidate."""
+    host = sinauto_allowed_host(host)
+    return _c(host, SAVED_ROWS_ROUTE, "POST", capability="read", operation_type=SAVED_ROWS_OPERATION,
+              content_type="application/x-www-form-urlencoded", body_fields=SAVED_ROWS_BODY_FIELDS)
+
+
 def notification_contracts(host: str, category_codes, entity: str = "MCMA") -> tuple[RouteContract, ...]:
     """One contract per alert category, plus the same-origin landing page
     a reader must navigate to before any fetch-based read runs.

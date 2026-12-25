@@ -521,7 +521,6 @@ def _run_with_mutex_held(config: RunnerConfig | None) -> int:
             storage_state,
             expected_identity=expected_identity,
             writer_plan=writer_plan,
-            identifiers=SearchIdentifiers(matricule=expected.registration.raw),
             writer_account=_writer_account_for(account_id),
             permit=permit,
             on_ready_for_review=on_ready_for_review,

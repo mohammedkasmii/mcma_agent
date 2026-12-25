@@ -11,11 +11,13 @@ is reachable only when the central server's opt-in
 envelope carrying the MODE_NORMAL_GOLDEN_CANARY execution profile.
 
 What it reuses, unchanged:
-  - navigation & identity: mcma.portal.capabilities.ReadCapability's
-    production search()/open()/observe_identity() (the DRY_RUN path), with
-    this module's network policy standing in as its structural
-    mission-authorization controller; mcma.portal.identity.verify_identity;
-    mcma.portal.mission.detect_observed_workflow/require_workflow_agreement;
+  - mission lookup & identity: the workstation DRY_RUN reader's
+    (mcma.portal.sinauto_mission_read): open_verified_mission() -- the
+    captured four-field search, exactly one candidate matching the full
+    plate and both report references, the two-ID open whose exact 302 is
+    verified and never followed, the index page -- then verify_form() on
+    the LIVE page once its own script has loaded the mission form. The
+    workflow gate (mcma.portal.mission) must also say Mode Normal;
   - DOM mechanics: mcma.portal.mode_normal_live.ModeNormalLiveDriver's
     golden primitives, called in the golden order of add_rubrique_row()
     (#VehRepareI -> Ajouter -> #IdRubrique/#MontantHT/#Taxe with the event
@@ -23,44 +25,50 @@ What it reuses, unchanged:
     checked -- the golden composite discards them, which a supervised
     production canary cannot;
   - native calculation: the golden TRIGGER_CALCULATIONS_JS, after a
-    read-only presence probe of the four golden functions;
-  - rendered-table read-back: writer._READ_NORMAL_ROWS_JS.
+    read-only presence probe of the four golden functions.
+
+Saved rows are reconciled by IdRubrique, never by a rendered label: the
+mission's own listeRapportDefDet read (the data the page's #RapportDetTable
+shows) is the only source, and every saved row must be a planned rubrique
+present once, with exactly the planned HT, Taxe and vetuste and
+TTC = HT + Taxe.
 
 What it never does: click Valider/Cloture/Enregistrer/GED (absent by
 construction, and the final endpoints are denied by the network policy at
 every moment); write #MontantChargeMutuelle/#MontantChargeSocietaire (only
-read); call any endpoint itself (no fetch/XHR is issued by this module --
-the only requests in a row window are the portal's own, fired by its own
-checkmark handler).
+read). The only requests it issues itself are the DRY_RUN reader's exact
+reads (the search and listeRapportDefDet for the one authorized mission);
+every request in a row window is the portal's own, fired by its own
+checkmark handler.
 
 Outcomes: READY_FOR_HUMAN_REVIEW only when every planned row reads back
-exactly once with exact HT/TVA, every planned header field reads back,
-the native calculation ran, and two independent summary reads both
-reconcile TVA and TTC with the approved plan. Every other path is
-WRITE_ABORTED (or IDENTITY_FAILED before any mutation). After an abort
-past the mission page, the visible browser is HELD (network fully denied,
-no further automation) until the employee closes it or the hold timeout
-expires, so the state can be reviewed.
+exactly once with exact amounts, every planned header field reads back,
+the native calculation ran, the saved rows' totals equal the plan's, and
+two independent summary reads both reconcile TVA and TTC with the plan.
+IDENTITY_FAILED when the lookup, the identity or the workflow did not
+confirm the mission -- before any mutation, by construction. Every other
+path is WRITE_ABORTED. After an abort that follows a mutation, the visible
+browser is HELD (network fully denied, no further automation) until the
+employee closes it or the hold timeout expires, so the state can be
+reviewed.
 """
 
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import re
 import time
 from decimal import Decimal, InvalidOperation
 from typing import Awaitable, Callable, Optional
 
 from mcma.domain.enums import RepairWorkflow
-from mcma.domain.normalize import normalize_text
-from mcma.domain.rubriques import MODE_NORMAL_TVA_RATES, RUBRIQUE_CATALOG
+from mcma.domain.rubriques import MODE_NORMAL_TVA_RATES
 from mcma.portal.browser import launch_browser
 from mcma.portal.canary_network import ModeNormalCanaryNetworkPolicy, install_canary_guard
-from mcma.portal.capabilities import LeaseHandle, ReadCapability, SearchIdentifiers, portal_origin
-from mcma.portal.identity import ExpectedIdentity, verify_identity
+from mcma.portal.capabilities import LeaseHandle, portal_origin
+from mcma.portal.identity import ExpectedIdentity
 from mcma.portal.interception import hardened_context_options
-from mcma.portal.mission import detect_observed_workflow, observe_identity, require_workflow_agreement
+from mcma.portal.mission import detect_observed_workflow, require_workflow_agreement
 from mcma.portal.mode_normal_live import (
     ID_RUBRIQUE_SELECTOR,
     MONTANT_HT_SELECTOR,
@@ -68,7 +76,18 @@ from mcma.portal.mode_normal_live import (
     WAIT_BEFORE_CHECKMARK_MS,
     ModeNormalLiveDriver,
 )
-from mcma.portal.sinauto_contracts import DEFAULT_SINAUTO_HOST, identity_read_contracts
+from mcma.portal.sinauto_contracts import DEFAULT_SINAUTO_HOST, identity_read_contracts, sinauto_allowed_host
+from mcma.portal.sinauto_mission_read import (
+    FORM_FIELDS,
+    IdentityNotConfirmed,
+    SavedRow,
+    SinAutoCandidate,
+    fetch_saved_rows,
+    open_verified_mission,
+    read_live_form,
+    require_complete_identity,
+    verify_form,
+)
 from mcma.portal.workstation_execute import (
     PHASE_VERIFYING,
     PHASE_WRITING,
@@ -78,13 +97,16 @@ from mcma.portal.workstation_execute import (
 )
 from mcma.portal.workstation_sessions import WORKSTATION_ACCOUNT_IDS
 from mcma.portal.writer import McmaWriterAccountContext, WriterPlanData
-from mcma.portal.writer import _READ_NORMAL_ROWS_JS as READ_RENDERED_ROWS_JS
 
 CANARY_ACCOUNT_IDS = frozenset(WORKSTATION_ACCOUNT_IDS)  # MCMA Oujda / MCMA Nador only
 CANARY_RUBRIQUE_VALUES = frozenset(r.value for r in MODE_NORMAL_TVA_RATES)
 ABORT_HOLD_SECONDS = 30 * 60
 READBACK_ATTEMPTS = 8
 READBACK_INTERVAL_MS = 500
+# The mission page loads its form with its own script after the index
+# document; the four identity fields are awaited for at most this many
+# polls (READBACK_INTERVAL_MS apart) before the identity check runs.
+FORM_WAIT_ATTEMPTS = 20
 
 GOLDEN_CALCULATION_FUNCTIONS = (
     "CalculerMontantDommage", "CalculerMntArrete", "CalculerMontantTTC", "CalculerMontantVetuste",
@@ -158,56 +180,71 @@ def parse_portal_amount(raw: object) -> Optional[Decimal]:
     return None
 
 
-def _catalog_rubrique_of(cell: object) -> Optional[str]:
-    """Which catalog rubrique a rendered first-column cell denotes: its id,
-    its catalog label, or "<id> <label>" / "<id> - <label>". None when it
-    matches none or more than one."""
-    text = normalize_text(str(cell or ""))
-    if not text:
-        return None
-    matches = set()
-    for value, label in RUBRIQUE_CATALOG.items():
-        norm_label = normalize_text(label)
-        if text in (value, norm_label, f"{value} {norm_label}"):
-            matches.add(value)
-    return next(iter(matches)) if len(matches) == 1 else None
-
-
-def classify_table(rows: object, writer_plan: WriterPlanData) -> dict:
-    """Validates EVERY saved row currently rendered against the approved
-    plan and returns {rubrique_value: row} for those present. Raises
-    CanaryAbort on: unrecognized/unplanned rubrique, a duplicate rubrique,
-    or a planned rubrique whose rendered HT/TVA differs from the plan."""
-    if not isinstance(rows, list):
-        raise CanaryAbort("ROWS_UNREADABLE")
+def reconcile_saved_rows(rows: object, writer_plan: WriterPlanData) -> dict:
+    """Validates EVERY saved row of the mission (listeRapportDefDet) against
+    the approved plan, matching on IdRubrique only, and returns
+    {rubrique_value: SavedRow} for those present. Raises CanaryAbort on: a
+    rubrique the plan does not contain, a rubrique saved twice, or a
+    planned rubrique whose saved HT, Taxe or vetuste differ from the plan
+    or whose TTC is not HT + Taxe."""
+    if not isinstance(rows, tuple) or not all(isinstance(r, SavedRow) for r in rows):
+        raise CanaryAbort("SAVED_ROWS_UNREADABLE")
+    intents = {i.rubrique_id.value: i for i in writer_plan.row_intents}
     present: dict = {}
     for row in rows:
-        if not isinstance(row, dict):
-            raise CanaryAbort("ROWS_UNREADABLE")
-        rubrique = _catalog_rubrique_of(row.get("rubrique_cell"))
-        if rubrique is None:
-            raise CanaryAbort("UNRECOGNIZED_EXISTING_ROW")
-        intent = next((i for i in writer_plan.row_intents if i.rubrique_id.value == rubrique), None)
+        intent = intents.get(row.rubrique)
         if intent is None:
-            raise CanaryAbort("UNEXPECTED_EXISTING_ROW")
-        if rubrique in present:
-            raise CanaryAbort("DUPLICATE_RUBRIQUE_ROW")
-        ht = parse_portal_amount(row.get("MontantHT"))
-        tva = parse_portal_amount(row.get("Taxe"))
-        if ht is None or tva is None or ht != intent.ht.amount or tva != intent.tva.amount:
-            raise CanaryAbort("EXISTING_ROW_MISMATCH")
-        present[rubrique] = row
+            raise CanaryAbort("UNEXPECTED_SAVED_ROW")
+        if row.rubrique in present:
+            raise CanaryAbort("DUPLICATE_SAVED_ROW")
+        if (
+            row.ht != intent.ht.amount or row.taxe != intent.tva.amount
+            or row.vetuste != intent.vetuste.amount or row.ttc != row.ht + row.taxe
+        ):
+            raise CanaryAbort("SAVED_ROW_MISMATCH")
+        present[row.rubrique] = row
     return present
+
+
+def saved_totals_refusal(present: dict, writer_plan: WriterPlanData) -> Optional[str]:
+    """The complete saved set against the plan: every planned rubrique
+    saved, and the saved HT, Taxe and TTC sums equal the plan's."""
+    planned = {i.rubrique_id.value for i in writer_plan.row_intents}
+    if set(present) != planned:
+        return "FINAL_ROW_SET_MISMATCH"
+    rows = list(present.values())
+    expected_ht = sum((i.ht.amount for i in writer_plan.row_intents), Decimal("0"))
+    expected_tva = sum((i.tva.amount for i in writer_plan.row_intents), Decimal("0"))
+    if sum((r.ht for r in rows), Decimal("0")) != expected_ht:
+        return "SAVED_TOTAL_HT_MISMATCH"
+    if sum((r.taxe for r in rows), Decimal("0")) != expected_tva:
+        return "SAVED_TOTAL_TVA_MISMATCH"
+    if sum((r.ttc for r in rows), Decimal("0")) != expected_ht + expected_tva:
+        return "SAVED_TOTAL_TTC_MISMATCH"
+    return None
 
 
 def canary_precondition_refusal(
     writer_plan: object, writer_account: object, permit: object, host: str,
+    expected_identity: object = None,
 ) -> Optional[str]:
     """Portal-layer re-check of the canary preconditions, BEFORE any browser
     exists (the API, the dispatcher and the runner composition each already
-    checked their own share). A fixed reason code, or None."""
-    if host != DEFAULT_SINAUTO_HOST:
+    checked their own share). A fixed reason code, or None.
+
+    `host` is DEFAULT_SINAUTO_HOST from the production entry point, which
+    takes no host at all; only the isolated browser test reaches this with
+    an explicit loopback host (sinauto_allowed_host's reviewed rule)."""
+    try:
+        sinauto_allowed_host(host)
+    except ValueError:
         return "HOST_NOT_PINNED"
+    if not isinstance(expected_identity, ExpectedIdentity):
+        return "IDENTITY_TYPE"
+    try:
+        require_complete_identity(expected_identity)
+    except IdentityNotConfirmed:
+        return "IDENTITY_INCOMPLETE"
     if not isinstance(writer_plan, WriterPlanData):
         return "PLAN_TYPE"
     if writer_plan.repair_workflow is not RepairWorkflow.MODE_NORMAL:
@@ -224,6 +261,10 @@ def canary_precondition_refusal(
             return "ZERO_RATE_ROW_HAS_TVA"
         if rate > 0 and intent.tva.amount == 0:
             return "TAXABLE_ROW_HAS_NO_TVA"
+        if intent.vetuste.amount != 0:
+            # The golden sequence types no vetuste, so a planned one could
+            # never be reconciled: refuse before the browser opens.
+            return "VETUSTE_NOT_SUPPORTED"
     if not isinstance(writer_account, McmaWriterAccountContext):
         return "ACCOUNT_CONTEXT"
     if writer_account.account_id not in CANARY_ACCOUNT_IDS:
@@ -245,7 +286,7 @@ def _amount_equal(raw: object, expected: Decimal) -> bool:
 
 class _Run:
     def __init__(self, page, driver, policy, permit, expected_identity, writer_plan, closed: asyncio.Event,
-                 *, readback_attempts: int, readback_interval_ms: int):
+                 *, origin: str, readback_attempts: int, readback_interval_ms: int):
         self.page = page
         self.driver = driver
         self.policy = policy
@@ -253,8 +294,10 @@ class _Run:
         self.expected_identity = expected_identity
         self.plan = writer_plan
         self.closed = closed
+        self.origin = origin
         self.readback_attempts = readback_attempts
         self.readback_interval_ms = readback_interval_ms
+        self.candidate: Optional[SinAutoCandidate] = None
         self.rows_written = 0
         self.mutated = False
 
@@ -270,21 +313,54 @@ class _Run:
         except Exception:
             raise CanaryAbort("LEASE_INVALID") from None
 
-    async def recheck_identity(self) -> None:
-        try:
-            verify_identity(self.expected_identity, await observe_identity(self.page))
-            require_workflow_agreement(RepairWorkflow.MODE_NORMAL, await detect_observed_workflow(self.page))
-        except Exception:
-            raise CanaryAbort("IDENTITY_OR_WORKFLOW_CHANGED") from None
-
     async def evaluate(self, script, arg=None, *, reason: str):
         try:
             return await (self.page.evaluate(script) if arg is None else self.page.evaluate(script, arg))
         except Exception:
             raise CanaryAbort(reason) from None
 
-    async def read_table(self) -> dict:
-        return classify_table(await self.evaluate(READ_RENDERED_ROWS_JS, reason="ROWS_UNREADABLE"), self.plan)
+    # -- identity: the DRY_RUN reader's check, on the live page ------------
+
+    async def await_live_form(self) -> object:
+        """The page's own script loads the mission form after the index
+        document. Poll (bounded) until each identity field is present
+        exactly once; whatever is there afterwards goes to verify_form."""
+        form: object = None
+        for attempt in range(FORM_WAIT_ATTEMPTS):
+            self.guard()
+            try:
+                form = await read_live_form(self.page)
+            except Exception:
+                form = None
+            counts = form.get("counts") if isinstance(form, dict) else None
+            if isinstance(counts, dict) and all(counts.get(name) == 1 for name in FORM_FIELDS):
+                return form
+            if attempt + 1 < FORM_WAIT_ATTEMPTS:
+                await self.page.wait_for_timeout(self.readback_interval_ms)
+        return form
+
+    async def confirm_identity(self, form: object) -> None:
+        """Raises IdentityNotConfirmed (or a workflow error) -- never a
+        tie-break, never a guess."""
+        assert self.candidate is not None
+        verify_form(form, self.candidate, self.expected_identity)
+        require_workflow_agreement(RepairWorkflow.MODE_NORMAL, await detect_observed_workflow(self.page))
+
+    async def recheck_identity(self) -> None:
+        try:
+            await self.confirm_identity(await read_live_form(self.page))
+        except Exception:
+            raise CanaryAbort("IDENTITY_OR_WORKFLOW_CHANGED") from None
+
+    # -- saved rows, by IdRubrique ---------------------------------------
+
+    async def saved_rows(self) -> dict:
+        assert self.candidate is not None
+        try:
+            rows = await fetch_saved_rows(self.page, self.origin, self.candidate.id_mission)
+        except Exception:
+            raise CanaryAbort("SAVED_ROWS_UNREADABLE") from None
+        return reconcile_saved_rows(rows, self.plan)
 
     # -- one row ---------------------------------------------------------
 
@@ -293,9 +369,9 @@ class _Run:
         await self.lease()
         self.guard()
         await self.recheck_identity()
-        before = await self.read_table()
+        before = await self.saved_rows()
         if rubrique in before:
-            return  # already present with exact amounts -- no mutation
+            return  # already saved with exact amounts -- no mutation
         self.guard()
 
         # Golden order (ModeNormalLiveDriver.add_rubrique_row), every step checked.
@@ -340,17 +416,20 @@ class _Run:
         await self.lease()
 
     async def _await_exact_readback(self, intent, before: dict) -> None:
+        """The new row must appear exactly once with exact amounts, every
+        row saved before must be unchanged (same row id, same amounts), and
+        nothing else may appear."""
         rubrique = intent.rubrique_id.value
         for attempt in range(self.readback_attempts):
             self.guard()
-            raw = await self.evaluate(READ_RENDERED_ROWS_JS, reason="ROWS_UNREADABLE")
             try:
-                after = classify_table(raw, self.plan)
+                after = await self.saved_rows()
             except CanaryAbort as exc:
-                if exc.reason in ("UNEXPECTED_EXISTING_ROW", "DUPLICATE_RUBRIQUE_ROW", "EXISTING_ROW_MISMATCH",
-                                  "UNRECOGNIZED_EXISTING_ROW"):
+                if exc.reason in ("UNEXPECTED_SAVED_ROW", "DUPLICATE_SAVED_ROW", "SAVED_ROW_MISMATCH"):
                     raise CanaryAbort(f"READBACK_{exc.reason}") from None
                 raise
+            if any(after.get(r) != row for r, row in before.items()):
+                raise CanaryAbort("READBACK_ROW_SET_CHANGED")
             if rubrique in after:
                 if set(after) != set(before) | {rubrique}:
                     raise CanaryAbort("READBACK_ROW_SET_CHANGED")
@@ -408,9 +487,9 @@ class _Run:
         expected_ttc = expected_ht + expected_tva
         first = await self.evaluate(READ_TOTALS_JS, reason="SUMMARY_UNREADABLE")
         self.guard()
-        table = await self.read_table()
-        if set(table) != {i.rubrique_id.value for i in self.plan.row_intents}:
-            raise CanaryAbort("FINAL_ROW_SET_MISMATCH")
+        refusal = saved_totals_refusal(await self.saved_rows(), self.plan)
+        if refusal is not None:
+            raise CanaryAbort(refusal)
         second = await self.evaluate(READ_TOTALS_JS, reason="SUMMARY_UNREADABLE")
         for summary in (first, second):
             if not isinstance(summary, dict):
@@ -423,35 +502,16 @@ class _Run:
         await self.lease()
 
 
-# NOT YET ON THE CAPTURED READ FLOW. The canary still identifies the
-# mission through the generic ReadCapability search/open, which is mock-
-# shaped: two search fields, a `data` array, and a one-ID link. Against the
-# real portal that yields no candidate, so a run ends IDENTITY_FAILED
-# before any write. Its policy therefore keeps admitting exactly the
-# search its reader sends. Moving it to mcma.portal.sinauto_mission_read's
-# captured flow (four fields, aaData, the two-ID open and its 302, the
-# page's getMission load) changes the canary's approved network policy and
-# is a separate, owner-approved increment.
-_CANARY_SEARCH_BODY_FIELDS = frozenset({"Matricule", "ReferenceCie"})
-
-
-def canary_search_contracts(host: str = DEFAULT_SINAUTO_HOST):
-    page, search = identity_read_contracts(host)
-    return page, dataclasses.replace(search, body_fields=_CANARY_SEARCH_BODY_FIELDS)
-
-
 async def run_mode_normal_golden_canary(
     storage_state: dict,
     *,
     expected_identity: ExpectedIdentity,
     writer_plan: WriterPlanData,
-    identifiers: SearchIdentifiers,
     writer_account: McmaWriterAccountContext,
     permit: LeaseHandle,
     on_ready_for_review: OnReadyForReview,
     on_phase: OnPhase = lambda phase: None,
     on_evidence: OnEvidence = lambda evidence: None,
-    host: str = DEFAULT_SINAUTO_HOST,
     launcher=launch_browser,
     driver_factory=ModeNormalLiveDriver,
     abort_hold_seconds: float = ABORT_HOLD_SECONDS,
@@ -459,10 +519,43 @@ async def run_mode_normal_golden_canary(
     readback_interval_ms: int = READBACK_INTERVAL_MS,
     clock: Callable[[], float] = time.monotonic,
 ) -> str:
-    """Returns READY_FOR_HUMAN_REVIEW, IDENTITY_FAILED or WRITE_ABORTED (the
-    executor's WRITER_ALLOWED_RESULTS). Does not return until the visible
-    browser is closed (or, after an abort, the hold timeout elapses);
-    cancellation closes it and propagates."""
+    """The production entry point. It takes no host: the canary always
+    targets DEFAULT_SINAUTO_HOST, in a VISIBLE browser on the employee's
+    workstation. Returns READY_FOR_HUMAN_REVIEW, IDENTITY_FAILED or
+    WRITE_ABORTED (the executor's WRITER_ALLOWED_RESULTS). Does not return
+    until the visible browser is closed (or, after an abort that followed a
+    mutation, the hold timeout elapses); cancellation closes it and
+    propagates."""
+    return await _run_canary(
+        storage_state, host=DEFAULT_SINAUTO_HOST, expected_identity=expected_identity,
+        writer_plan=writer_plan, writer_account=writer_account, permit=permit,
+        on_ready_for_review=on_ready_for_review, on_phase=on_phase, on_evidence=on_evidence,
+        launcher=launcher, driver_factory=driver_factory, abort_hold_seconds=abort_hold_seconds,
+        readback_attempts=readback_attempts, readback_interval_ms=readback_interval_ms, clock=clock,
+    )
+
+
+async def _run_canary(
+    storage_state: dict,
+    *,
+    host: str,
+    expected_identity: ExpectedIdentity,
+    writer_plan: WriterPlanData,
+    writer_account: McmaWriterAccountContext,
+    permit: LeaseHandle,
+    on_ready_for_review: OnReadyForReview,
+    on_phase: OnPhase,
+    on_evidence: OnEvidence,
+    launcher,
+    driver_factory,
+    abort_hold_seconds: float,
+    readback_attempts: int,
+    readback_interval_ms: int,
+    clock: Callable[[], float],
+) -> str:
+    """The run itself. `host` is the production host from the entry point
+    above; the isolated browser test alone calls this with its loopback
+    portal (sinauto_allowed_host's reviewed loopback rule)."""
     evidence: dict = {"outcome": None, "reason": None, "rows_written": 0, "records": []}
 
     def emit(outcome: str, reason: Optional[str], policy=None, run=None) -> None:
@@ -475,7 +568,7 @@ async def run_mode_normal_golden_canary(
         except Exception:
             pass
 
-    refusal = canary_precondition_refusal(writer_plan, writer_account, permit, host)
+    refusal = canary_precondition_refusal(writer_plan, writer_account, permit, host, expected_identity)
     if refusal is not None:
         emit(WRITE_OUTCOME_WRITE_ABORTED, f"PRECONDITION_{refusal}")
         return WRITE_OUTCOME_WRITE_ABORTED
@@ -485,11 +578,9 @@ async def run_mode_normal_golden_canary(
         emit(WRITE_OUTCOME_WRITE_ABORTED, "PRECONDITION_LEASE_INVALID")
         return WRITE_OUTCOME_WRITE_ABORTED
 
-    search_contracts = canary_search_contracts(host)
-    search_page_route = next(c.route for c in search_contracts if c.operation_type == "search_page")
-
+    origin = portal_origin(host)
     async with launcher(headless=False) as browser:
-        policy = ModeNormalCanaryNetworkPolicy(search_contracts, host=host, clock=clock)
+        policy = ModeNormalCanaryNetworkPolicy(identity_read_contracts(host), host=host, clock=clock)
         context = await browser.new_context(
             **hardened_context_options({"storage_state": storage_state, "accept_downloads": False})
         )
@@ -506,50 +597,56 @@ async def run_mode_normal_golden_canary(
             except Exception:
                 pass
 
+        async def _hold_if_mutated() -> None:
+            if run is not None and run.mutated and not closed.is_set():
+                try:
+                    await asyncio.wait_for(closed.wait(), timeout=abort_hold_seconds)
+                except asyncio.TimeoutError:
+                    pass
+
         try:
             page = await context.new_page()
             context.on("close", _on_closed)
             page.on("close", _on_closed)
             await install_canary_guard(context, policy, page)
             driver = driver_factory(page)
-            run = _Run(page, driver, policy, permit, expected_identity, writer_plan, closed,
+            run = _Run(page, driver, policy, permit, expected_identity, writer_plan, closed, origin=origin,
                        readback_attempts=readback_attempts, readback_interval_ms=readback_interval_ms)
 
-            # -- 1. production search + exact mission open (no mutation) --
+            # -- 1. the DRY_RUN lookup + live identity (no mutation possible) --
             try:
-                await page.goto(f"{portal_origin(host)}{search_page_route}")
+                opened = await open_verified_mission(page, policy, origin, expected_identity)
+                run.candidate = opened.candidate
                 run.guard()
-                reader = ReadCapability(context, page, host, mission_policy_controller=policy)
-                candidates = await reader.search(identifiers)
-                if len(candidates) != 1:
-                    raise _IdentityRefused("CANDIDATE_NOT_UNIQUE")
-                await reader.open(candidates[0])
+                await run.confirm_identity(await run.await_live_form())
                 run.guard()
-                verify_identity(expected_identity, await reader.observe_identity())
-                require_workflow_agreement(RepairWorkflow.MODE_NORMAL, await detect_observed_workflow(page))
+                policy.enter_mission()
             except CanaryAbort:
                 raise
-            except _IdentityRefused as exc:
+            except IdentityNotConfirmed as exc:
                 policy.abort()
                 emit(WRITE_OUTCOME_IDENTITY_FAILED, exc.reason, policy, run)
                 await _close_context()
                 return WRITE_OUTCOME_IDENTITY_FAILED
             except Exception:
                 policy.abort()
-                reason = "NETWORK_VIOLATION" if policy.has_violation else "IDENTITY_OR_NAVIGATION_FAILED"
-                outcome = WRITE_OUTCOME_WRITE_ABORTED if policy.has_violation else WRITE_OUTCOME_IDENTITY_FAILED
+                if policy.has_violation:
+                    reason = "UNEXPECTED_REDIRECT" if "UNEXPECTED_REDIRECT" in policy.violations else "NETWORK_VIOLATION"
+                    outcome = WRITE_OUTCOME_WRITE_ABORTED
+                else:
+                    reason, outcome = "IDENTITY_OR_NAVIGATION_FAILED", WRITE_OUTCOME_IDENTITY_FAILED
                 emit(outcome, reason, policy, run)
                 await _close_context()
                 return outcome
             run.guard()
 
-            # -- 2. rows, golden sequence, exact read-back each --
+            # -- 2. rows, golden sequence, exact read-back by IdRubrique --
             on_phase(PHASE_WRITING)
             for index, intent in enumerate(writer_plan.row_intents):
                 await run.write_row(index, intent)
             # -- 3. approved header fields --
             await run.fill_and_verify_fields()
-            # -- 4. native calculation + independent summary verification --
+            # -- 4. native calculation + saved totals + summary verification --
             on_phase(PHASE_VERIFYING)
             await run.calculate_and_verify()
             run.guard()
@@ -563,11 +660,7 @@ async def run_mode_normal_golden_canary(
         except CanaryAbort as exc:
             policy.abort()
             emit(WRITE_OUTCOME_WRITE_ABORTED, exc.reason, policy, run)
-            if not closed.is_set():
-                try:
-                    await asyncio.wait_for(closed.wait(), timeout=abort_hold_seconds)
-                except asyncio.TimeoutError:
-                    pass
+            await _hold_if_mutated()
             return WRITE_OUTCOME_WRITE_ABORTED
         except asyncio.CancelledError:
             policy.abort()
@@ -577,11 +670,7 @@ async def run_mode_normal_golden_canary(
             # Unexpected: fail closed, never READY.
             policy.abort()
             emit(WRITE_OUTCOME_WRITE_ABORTED, "INTERNAL_ERROR", policy, run)
-            if run is not None and run.mutated and not closed.is_set():
-                try:
-                    await asyncio.wait_for(closed.wait(), timeout=abort_hold_seconds)
-                except asyncio.TimeoutError:
-                    pass
+            await _hold_if_mutated()
             return WRITE_OUTCOME_WRITE_ABORTED
         finally:
             await _close_context()
