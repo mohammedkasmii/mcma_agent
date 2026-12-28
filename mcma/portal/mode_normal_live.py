@@ -349,6 +349,19 @@ class ModeNormalLiveDriver:
         await self._page.evaluate(CHECKMARK_JS)
         await self._page.wait_for_timeout(WAIT_AFTER_CHECKMARK_MS)
 
+    async def click_checkmark_column(self) -> None:
+        """Golden Method A alone: the Playwright click on the 7th column."""
+        column = self._page.locator(CHECKMARK_COLUMN_SELECTOR).first
+        if await column.count() > 0:
+            try:
+                await column.click(timeout=2000, force=True)
+            except Exception:
+                pass
+
+    async def click_checkmark_js(self) -> bool:
+        """Golden Method B alone: CHECKMARK_JS."""
+        return bool(await self._page.evaluate(CHECKMARK_JS))
+
     # -- composed operation ---------------------------------------------
 
     async def add_rubrique_row(self, rubrique_id: str, montant_ht: str, taxe: str) -> None:

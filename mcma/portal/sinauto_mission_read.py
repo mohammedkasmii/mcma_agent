@@ -371,6 +371,9 @@ class PolicyDecision:
     # The admitted document is fetched (the server sees the visit) but the
     # browser is given INERT_SEARCH_HTML instead of the page.
     inert: bool = False
+    # The policy wants the answer's text (note_body(token, text)) before the
+    # browser gets it unchanged -- the canary's row create only.
+    capture_body: bool = False
 
 
 class SinAutoMissionReadPolicy:
@@ -579,6 +582,7 @@ def make_route_handler(policy, origin: str, *, main_frame=None):
     optional. `main_frame` is a callable returning the one page's main
     frame (None: any top-level frame counts as main)."""
     note_status = getattr(policy, "note_status", None)
+    note_body = getattr(policy, "note_body", None)
 
     async def handler(route: "Route") -> None:
         try:
@@ -616,6 +620,8 @@ def make_route_handler(policy, origin: str, *, main_frame=None):
                 # the page itself.
                 await route.fulfill(status=status, content_type="text/html; charset=utf-8", body=INERT_SEARCH_HTML)
                 return
+            if decision.capture_body and note_body is not None:
+                note_body(decision.token, await response.text())
             await route.fulfill(response=response)
         except Exception:
             policy.record_violation("ROUTE_ERROR")

@@ -172,9 +172,16 @@ def test_redacted_8000_scenario_reaches_ready_for_human_review():
     assert options["accept_downloads"] is False and options["service_workers"] == "block"
     assert "proxy" not in options and "ignore_https_errors" not in options
     assert evidence[-1]["outcome"] == "READY_FOR_HUMAN_REVIEW" and evidence[-1]["rows_written"] == 4
-    window = [r for r in evidence[-1]["records"] if r["reason"] == "ROW_WINDOW"]
-    assert [r["row_index"] for r in window] == [0, 1, 2, 3]
-    assert all(r["decision"] == "ALLOW" and r["path"] == replay.SAVE and r["status"] == 200 for r in window)
+    records = evidence[-1]["records"]
+    creates = [r for r in records if r["reason"] == "ROW_CREATE"]
+    assert [r["row_index"] for r in creates] == [0, 1, 2, 3]
+    assert all(r["decision"] == "ALLOW" and r["path"] == replay.SAVE and r["status"] == 200 for r in creates)
+    assert all(set(r["body_field_names"]) == set(replay.CREATE_FIELDS) for r in creates)
+    dropdowns = [r for r in records if r["reason"] == "RUBRIQUE_LIST_READ"]
+    assert len(dropdowns) == 4 and all(r["status"] == 200 and r["phase"] == "MISSION" for r in dropdowns)
+    # every saved row is the one this run created, under the id the portal named
+    assert [r["IdRapportDefDet"] for r in harness.portal.saved] == ["900", "901", "902", "903"]
+    assert not [r for r in records if r["decision"] != "ALLOW" and r["phase"] != "REVIEW"]
     _assert_guarded(harness)
 
 
@@ -200,12 +207,13 @@ def test_golden_row_sequence_is_used_exactly_and_zero_tax_is_not_typed():
     assert harness.page.calls[-1] == "calc"
 
 
-def test_an_exact_saved_row_is_recognized_by_idrubrique_and_not_rewritten():
+def test_the_fill_starts_only_from_an_empty_repair_table():
+    """Even a row exactly as planned: the fill never builds on rows it did
+    not create itself."""
     harness = replay.Harness(lambda page: page.portal.saved.append(replay.saved_row(1, "3", "5000", "0")))
-    outcome, _, _ = _run(harness)
-    assert outcome == "READY_FOR_HUMAN_REVIEW"
-    assert ("select", ID_RUBRIQUE_SELECTOR, "3") not in harness.page.calls
-    assert len(harness.portal.writes()) == 3
+    outcome, _, evidence = _run(harness)
+    assert outcome == "WRITE_ABORTED" and evidence[-1]["reason"] == "REPAIR_TABLE_NOT_EMPTY"
+    assert harness.page.calls == [] and harness.portal.writes() == []
 
 
 def test_approved_header_fields_are_filled_and_read_back():
@@ -326,19 +334,17 @@ def test_an_unreviewed_request_while_the_mission_page_loads_aborts_with_zero_wri
 # --------------------------------------------------------------------- #
 
 
-@pytest.mark.parametrize("rows,reason", [
-    ([replay.saved_row(1, "3", "5000", "0"), replay.saved_row(2, "3", "5000", "0")], "DUPLICATE_SAVED_ROW"),
-    ([replay.saved_row(1, "1", "100", "20")], "UNEXPECTED_SAVED_ROW"),
-    ([replay.saved_row(1, "7", "999", "240")], "SAVED_ROW_MISMATCH"),
-    ([replay.saved_row(1, "7", "1200", "200")], "SAVED_ROW_MISMATCH"),
-    ([replay.saved_row(1, "7", "1200", "240", ttc="1400")], "SAVED_ROW_MISMATCH"),
-    ([replay.saved_row(1, "7", "1200", "240", vetuste="50")], "SAVED_ROW_MISMATCH"),
+@pytest.mark.parametrize("rows", [
+    [replay.saved_row(1, "3", "5000", "0"), replay.saved_row(2, "3", "5000", "0")],
+    [replay.saved_row(1, "1", "100", "20")],
+    [replay.saved_row(1, "7", "999", "240")],
+    [replay.saved_row(1, "7", "1200", "240", vetuste="50")],
 ])
-def test_unexpected_or_conflicting_saved_rows_abort_before_any_mutation(rows, reason):
+def test_any_existing_saved_row_aborts_before_any_mutation(rows):
     harness = replay.Harness(lambda page: page.portal.saved.extend(rows))
     outcome, _, evidence = _run(harness)
     assert outcome == "WRITE_ABORTED"
-    assert evidence[-1]["reason"] == reason
+    assert evidence[-1]["reason"] == "REPAIR_TABLE_NOT_EMPTY"
     assert harness.page.calls == [] and harness.portal.writes() == []
 
 
@@ -396,12 +402,96 @@ def test_row_that_never_persists_aborts():
     assert len(harness.portal.writes()) == 1
 
 
-def test_row_save_window_request_cap_breach_aborts():
-    harness = replay.Harness(lambda page: setattr(page, "save_requests", 7))
+def test_a_second_create_for_one_row_is_blocked_before_it_is_sent():
+    harness = replay.Harness(lambda page: setattr(page, "save_requests", 2))
     ev = _aborted(harness)
     assert ev["reason"] == "NETWORK_VIOLATION"
     assert any(r["reason"] == "WINDOW_CAP" for r in ev["records"])
-    assert len(harness.portal.writes()) == 6
+    assert len(harness.portal.writes()) == 1
+
+
+# --------------------------------------------------------------------- #
+# Each create bound to the verified mission and the planned row
+# --------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("overrides,reason", [
+    ({"IdMission": "5199999"}, "ROW_CREATE_MISSION"),
+    ({"IdRubrique": "8"}, "ROW_CREATE_RUBRIQUE"),
+    ({"LibRubrique": "MAIN D'OEUVRE MECANIQUE"}, "ROW_CREATE_LABEL"),
+    ({"MontantHT": "5001.00"}, "ROW_CREATE_AMOUNT"),
+    ({"MontantTTC": "5000.01"}, "ROW_CREATE_AMOUNT"),
+    ({"MontantHT": "5 000,00"}, "ROW_CREATE_AMOUNT"),
+    ({"Taxe": "1.00"}, "ROW_CREATE_AMOUNT"),
+    ({"MontantVetuste": "10"}, "ROW_CREATE_VETUSTE"),
+    ({"IdRapportDefDet": "900"}, "ROW_CREATE_NOT_NEW"),
+    ({"edit": "1"}, "ROW_CREATE_FIELDS"),
+    ({"MontantChargeMutuelle": "1"}, "WINDOW_NOT_ROW_CREATE"),
+    ({"delete": None}, "WINDOW_NOT_ROW_CREATE"),
+], ids=["other-mission", "other-rubrique", "other-label", "ht", "ttc", "formatted-ht", "taxe", "vetuste",
+        "existing-row-id", "edit-flag", "charge-field", "missing-field"])
+def test_a_create_that_is_not_exactly_the_planned_row_is_never_sent(overrides, reason):
+    harness = replay.Harness(lambda page: page.create_body_overrides.update(overrides))
+    ev = _aborted(harness)
+    assert ev["reason"] == "NETWORK_VIOLATION"
+    assert any(r["reason"] == reason and r["decision"] == "DENY" for r in ev["records"])
+    assert harness.portal.writes() == []
+    assert ev["rows_written"] == 0
+
+
+@pytest.mark.parametrize("reply,status,reason", [
+    ({"isError": True, "statut": "error"}, 200, "READBACK_ROW_CREATE_REJECTED"),
+    ({"statut": "failure"}, 200, "READBACK_ROW_CREATE_REJECTED"),
+    ({"IdRapportDefDet": ""}, 200, "READBACK_ROW_CREATE_RESPONSE_UNREADABLE"),
+    ({}, 500, "READBACK_ROW_CREATE_REJECTED"),
+], ids=["is-error", "not-success", "no-row-id", "http-500"])
+def test_a_create_the_portal_does_not_confirm_stops_the_fill(reply, status, reason):
+    def configure(page):
+        page.portal.create_reply.update(reply)
+        page.portal.create_status = status
+    harness = replay.Harness(configure)
+    assert _aborted(harness)["reason"] == reason
+    assert len(harness.portal.writes()) == 1
+
+
+def test_a_returned_row_id_that_is_not_the_saved_row_stops_the_fill():
+    harness = replay.Harness(lambda page: page.portal.create_reply.update({"IdRapportDefDet": "123"}))
+    assert _aborted(harness)["reason"] == "READBACK_ROW_ID_MISMATCH"
+    assert len(harness.portal.writes()) == 1
+
+
+def test_the_checkmark_is_clicked_once_and_the_js_click_only_when_the_column_click_sent_nothing():
+    harness = replay.Harness(lambda page: setattr(page, "checkmark_column_works", False))
+    outcome, _, _ = _run(harness)
+    assert outcome == "READY_FOR_HUMAN_REVIEW"
+    assert harness.page.calls.count("checkmark") == 4 and harness.page.calls.count("checkmark_js") == 4
+    assert len(harness.portal.writes()) == 4
+    working = replay.Harness()
+    _run(working)
+    assert "checkmark_js" not in working.page.calls  # never both
+
+
+def test_a_second_dropdown_read_for_one_row_is_a_violation():
+    harness = replay.Harness(lambda page: setattr(page, "dropdown_requests", 2))
+    ev = _aborted(harness)
+    assert ev["reason"] == "NETWORK_VIOLATION"
+    assert harness.portal.writes() == []
+
+
+@pytest.mark.parametrize("request_", [
+    ("POST", replay.UPDATE), ("POST", replay.DELETE),
+    ("POST", "/SinAuto_MCMA/expertise/gestionExpert/expertEnregistrerMission"),
+    ("POST", "/SinAuto_MCMA/expertise/gestionExpert/expertCloturerMission"),
+    ("POST", "/SinAuto_MCMA/expertise/gestionExpert/soumettreMission"),
+    ("POST", "/SinAuto_MCMA/expertise/gestionExpert/validerRapport"),
+    ("POST", "/SinAuto_MCMA/expertise/ged/ajouterDocument"),
+], ids=["update", "delete", "enregistrer", "cloturer", "soumettre", "valider", "ged"])
+def test_row_edits_deletes_and_final_actions_are_never_sent(request_):
+    harness = replay.Harness(lambda page: page.page_requests.append(request_))
+    ev = _aborted(harness)
+    assert ev["reason"] == "NETWORK_VIOLATION"
+    assert request_ not in harness.portal.received
+    assert harness.portal.writes() == []
 
 
 def test_request_outside_the_row_window_aborts():
@@ -658,3 +748,57 @@ def test_amount_parser_is_exact_and_fails_closed_on_ambiguity():
     assert parse_portal_amount("240,00 DH") == Decimal("240.00")
     for ambiguous in ("5.000", "5,000", "", None, "abc", "1.2.3", "-5", "5000.001"):
         assert parse_portal_amount(ambiguous) is None
+
+
+# --------------------------------------------------------------------- #
+# The supervised test's plan (2,856.00 TTC; synthetic values)
+# --------------------------------------------------------------------- #
+
+SUPERVISED_ROWS = [("2", "1000.00", "200.00"), ("7", "900.00", "180.00"), ("12", "480.00", "96.00")]
+
+
+def _supervised_writer_plan():
+    return WriterPlanData(
+        repair_workflow=RepairWorkflow.MODE_NORMAL,
+        row_intents=tuple(PortalRowIntent(RubriqueId(r), Money(Decimal(h)), Money(Decimal(t)), Money(Decimal("0")))
+                          for r, h, t in SUPERVISED_ROWS),
+    )
+
+
+def test_the_supervised_plan_is_filled_verified_and_stops_at_review_with_no_final_action():
+    harness = replay.Harness()
+    outcome, ready, evidence = _run(harness, writer_plan=_supervised_writer_plan())
+    assert outcome == "READY_FOR_HUMAN_REVIEW" and ready == [True]
+    assert _saved(harness.portal) == [(r, Decimal(h), Decimal(t)) for r, h, t in SUPERVISED_ROWS]
+    assert sum(Decimal(r["MontantTTC"]) for r in harness.portal.saved) == Decimal("2856.00")
+    assert [r["LibRubrique"] for r in harness.portal.saved] == [replay.LABELS[r] for r, _, _ in SUPERVISED_ROWS]
+    # only the lookup, the page's reads, the dropdown, the creates -- no final action, no edit, no delete
+    allowed = {replay.SEARCH_PAGE, replay.SEARCH, replay.OPEN, replay.INDEX, replay.FORM, replay.ROWS,
+               replay.DROPDOWN, replay.SAVE}
+    assert {path for _, path in harness.portal.received} <= allowed
+    assert len(harness.portal.writes()) == 3 and evidence[-1]["rows_written"] == 3
+
+
+def test_the_mission_pages_favicon_is_blocked_without_stopping_the_fill():
+    """Live run 2026-12-28: the headed browser fetched the mission page's
+    favicon after getMission and aborted mission setup. It stays blocked
+    (never sent), is recorded, and the fill still reaches review."""
+    harness = replay.Harness(lambda page: setattr(page, "favicon", True))
+    outcome, ready, evidence = _run(harness, writer_plan=_supervised_writer_plan())
+    assert outcome == "READY_FOR_HUMAN_REVIEW", evidence[-1]["reason"]
+    assert ready == [True]
+    assert ("GET", replay.FAVICON) not in harness.portal.received
+    denied = [r for r in evidence[-1]["records"] if r["reason"] == "FAVICON_DENIED"]
+    assert len(denied) == 2 and all(r["decision"] == "DENY" for r in denied)
+    # during mission setup, and again inside a row window (it never takes the window's one create)
+    assert {r["phase"] for r in denied} == {"SEARCH", "ROW_WINDOW"}
+    assert not [r for r in evidence[-1]["records"]
+                if r["decision"] != "ALLOW" and r["reason"] != "FAVICON_DENIED" and r["phase"] != "REVIEW"]
+    assert len(harness.portal.writes()) == 3
+
+
+def test_another_image_request_of_type_other_still_stops_the_fill():
+    harness = replay.Harness(lambda page: page.page_requests.append(("GET", "/SinAuto_MCMA/public/images/x.ico")))
+    ev = _aborted(harness)
+    assert ev["reason"] == "NETWORK_VIOLATION"
+    assert harness.portal.writes() == []

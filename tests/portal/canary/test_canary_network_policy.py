@@ -8,14 +8,19 @@ an embedded SinAutoMissionReadPolicy decides every document and XHR."""
 
 import pytest
 
+from decimal import Decimal
+from urllib.parse import urlencode
+
 from mcma.portal.canary_network import (
-    ROW_WINDOW_MAX_REQUESTS,
     CanaryPhase,
     CanaryPolicyError,
     ModeNormalCanaryNetworkPolicy,
     RequestFacts,
+    RowCreateExpectation,
     body_field_names,
     normalize_evidence_path,
+    parse_row_create_response,
+    row_create_refusal,
 )
 from mcma.portal.contracts import RouteContract
 from mcma.portal.sinauto_contracts import DEFAULT_SINAUTO_HOST, identity_read_contracts
@@ -29,7 +34,10 @@ OPEN = "/SinAuto_MCMA/expertise/gestionExpert/getSinistre/idSinistre/11/idMissio
 INDEX = "/SinAuto_MCMA/expertise/gestionExpert/index"
 FORM = "/SinAuto_MCMA/expertise/gestionExpert/getMission/idMission/22"
 ROWS = "/SinAuto_MCMA/expertise/gestionExpert/listeRapportDefDet"
-SAVE = "/SinAuto_MCMA/expertise/gestionExpert/saveRubriqueRow"
+SAVE = "/SinAuto_MCMA/expertise/gestionExpert/createRapportDefDet"
+DROPDOWN = "/SinAuto_MCMA/gestion/reparation/listeRubriqueFactureDet/"
+EXPECT_7 = RowCreateExpectation(rubrique="7", ht=Decimal("1200.00"), tva=Decimal("240.00"))
+SUCCESS = '{"isError":false,"msg":"ok","statut":"success","IdRapportDefDet":"6100001"}'
 FORM_CT = "application/x-www-form-urlencoded; charset=UTF-8"
 
 
@@ -74,6 +82,26 @@ def _form_load(ctype: str | None = None, **kw):
 
 def _rows_read(body="IdMission=22", **kw):
     return _xhr(ROWS, body=body, **kw)
+
+
+def _create_fields(**overrides) -> list:
+    fields = {"IdRapportDefDet": "", "LibRubrique": "MAIN D'OEUVRE CARROSSERIE ", "IdRubrique": "7",
+              "MontantHT": "1200.00", "Taxe": "240.00", "MontantTTC": "1440.00", "TauxVetuste": "",
+              "MontantVetuste": "", "edit": "", "delete": "", "IdMission": "22"}
+    for name, value in overrides.items():
+        if value is None:
+            fields.pop(name)
+        else:
+            fields[name] = value
+    return list(fields.items())
+
+
+def _create(**overrides):
+    return _xhr(SAVE, body=urlencode(_create_fields(**overrides)))
+
+
+def _dropdown(**kw):
+    return _xhr(DROPDOWN, body=None, ctype=None, **kw)
 
 
 def _candidate():
@@ -188,12 +216,14 @@ def test_only_the_search_landing_page_is_served_inert():
 def test_background_requests_of_the_search_page_stay_violations():
     """Rendering the page inert is what keeps them from being sent; the
     guard still refuses each one if it ever were."""
-    for path in (SEARCH_POST, "/SinAuto_MCMA/expertise/FrontExpert/listeMissionExpert",
-                 "/SinAuto_MCMA/expertise/notification/alerte", "/SinAuto_MCMA/expertise/ged/liste"):
+    for path, reason in ((SEARCH_POST, "UNEXPECTED_REQUEST"),
+                         ("/SinAuto_MCMA/expertise/FrontExpert/listeMissionExpert", "UNEXPECTED_REQUEST"),
+                         ("/SinAuto_MCMA/expertise/notification/alerte", "UNEXPECTED_REQUEST"),
+                         ("/SinAuto_MCMA/expertise/ged/liste", "FINAL_ACTION")):
         policy = _policy()
         policy.decide(_doc(SEARCH_PAGE))
         assert not policy.decide(_xhr(path, body="sEcho=1&iDisplayStart=0", rtype="xhr")).allow
-        assert policy.violations == ("UNEXPECTED_REQUEST",)
+        assert policy.violations == (reason,)
 
 
 _INDEX_BACKGROUND = [
@@ -251,6 +281,56 @@ def test_the_index_pages_background_requests_are_fatal_everywhere_else(method, p
 def test_only_the_exact_pairs_as_xhr_are_tolerated_during_index_initialization(facts):
     policy = _at_index()
     assert not policy.decide(facts).allow
+    assert policy.has_violation
+
+
+FAVICON = "/SinAuto_MCMA/public/images/logo-mcma.ico"
+
+
+def _favicon(path=FAVICON, method="GET", rtype="other", **kw):
+    return _facts(BASE + path, method, rtype, nav=kw.pop("nav", False), **kw)
+
+
+def _favicon_states():
+    at_index = _at_index()
+    mission = _in_mission()
+    window = _in_mission()
+    window.open_row_window(0, EXPECT_7)
+    review = _in_mission()
+    review.enter_review()
+    return {"index": at_index, "mission": mission, "window": window, "review": review}
+
+
+@pytest.mark.parametrize("state", ["index", "mission", "window", "review"])
+def test_the_page_favicon_is_denied_without_violation_from_the_index_on(state):
+    policy = _favicon_states()[state]
+    for main in (True, False):  # the browser's own fetch; denied whichever frame it is attributed to
+        decision = policy.decide(_favicon(main=main))
+        assert decision.allow is False
+    assert not policy.has_violation
+    assert [r["reason"] for r in policy.evidence() if r["reason"] == "FAVICON_DENIED"] == ["FAVICON_DENIED"] * 2
+
+
+def test_the_favicon_before_the_index_stays_fatal():
+    policy = _policy()
+    policy.decide(_doc(SEARCH_PAGE))
+    assert policy.decide(_favicon()).allow is False
+    assert policy.violations == ("UNEXPECTED_REQUEST",)
+
+
+@pytest.mark.parametrize("facts", [
+    _favicon("/SinAuto_MCMA/public/images/nv_mission_aae.wav"),
+    _favicon("/SinAuto_MCMA/public/images/logo-mcma.jpg"),
+    _favicon("/SinAuto_MCMA/favicon.ico"),
+    _favicon(FAVICON + "?v=2"),
+    _favicon(method="POST"),
+    _favicon(body="a=1"),
+    _favicon(rtype="media"),
+    _favicon(rtype="document", nav=True),
+], ids=["sound", "other-image", "root-favicon", "query", "post", "body", "media", "navigation"])
+def test_anything_but_the_exact_favicon_stays_fatal(facts):
+    policy = _in_mission()
+    assert policy.decide(facts).allow is False
     assert policy.has_violation
 
 
@@ -392,42 +472,166 @@ def test_mission_phase_denies_everything_unreviewed_and_records_a_violation(fact
 # --------------------------------------------------------------------- #
 
 
-def test_row_window_allows_bounded_same_host_xhr_and_closes():
+def test_row_window_admits_exactly_one_create_bound_to_the_planned_row_and_closes():
     policy = _in_mission()
-    policy.open_row_window(0)
-    assert policy.decide(_xhr(SAVE)).allow
-    assert policy.decide(_xhr("/SinAuto_MCMA/expertise/gestionExpert/other", method="GET", body=None,
-                              ctype=None, rtype="fetch")).allow
+    policy.open_row_window(0, EXPECT_7)
+    decision = policy.decide(_create())
+    assert decision.allow and decision.capture_body
+    assert policy.decide(_rows_read()).allow  # the page's table reload, and the canary's read-back
+    policy.note_status(decision.token, 200)
+    policy.note_body(decision.token, SUCCESS)
+    outcome = policy.row_create_outcome()
+    assert (outcome.sent, outcome.status, outcome.row_id, outcome.refusal) == (True, 200, "6100001", None)
     policy.close_row_window()
     assert policy.phase is CanaryPhase.MISSION
-    assert policy.decide(_xhr(SAVE)).allow is False
+    assert policy.decide(_create()).allow is False
     assert policy.violations == ("XHR_OUTSIDE_WINDOW",)
 
 
-def test_row_window_enforces_its_request_cap_but_page_reads_do_not_count():
+def test_a_second_create_in_one_window_is_denied():
+    policy = _in_mission()
+    policy.open_row_window(0, EXPECT_7)
+    assert policy.decide(_create()).allow
+    assert policy.decide(_create()).allow is False
+    assert policy.violations == ("WINDOW_CAP",)
+
+
+def test_a_window_opened_without_a_planned_row_admits_no_create():
     policy = _in_mission()
     policy.open_row_window(0)
-    for _ in range(ROW_WINDOW_MAX_REQUESTS):
-        assert policy.decide(_xhr(SAVE)).allow
-        assert policy.decide(_rows_read()).allow  # the page's table reload, and the canary's read-back
-    assert policy.decide(_xhr(SAVE)).allow is False
-    assert policy.violations == ("WINDOW_CAP",)
+    assert policy.decide(_create()).allow is False
+    assert policy.violations == ("WINDOW_NOT_ARMED",)
+
+
+@pytest.mark.parametrize("overrides,reason", [
+    ({"IdMission": "23"}, "ROW_CREATE_MISSION"),
+    ({"IdRapportDefDet": "6100000"}, "ROW_CREATE_NOT_NEW"),
+    ({"IdRubrique": "8"}, "ROW_CREATE_RUBRIQUE"),
+    ({"LibRubrique": "MAIN D''OEUVRE PEINTURE "}, "ROW_CREATE_LABEL"),
+    ({"MontantHT": "1200.01"}, "ROW_CREATE_AMOUNT"),
+    ({"Taxe": ""}, "ROW_CREATE_AMOUNT"),
+    ({"MontantTTC": "1440.000000001"}, "ROW_CREATE_AMOUNT"),
+    ({"MontantHT": "1 200,00"}, "ROW_CREATE_AMOUNT"),
+    ({"TauxVetuste": "5"}, "ROW_CREATE_VETUSTE"),
+    ({"delete": "x"}, "ROW_CREATE_FIELDS"),
+    ({"Extra": "1"}, "WINDOW_NOT_ROW_CREATE"),
+    ({"edit": None}, "WINDOW_NOT_ROW_CREATE"),
+])
+def test_a_create_that_differs_from_the_planned_row_is_denied(overrides, reason):
+    policy = _in_mission()
+    policy.open_row_window(0, EXPECT_7)
+    assert policy.decide(_create(**overrides)).allow is False
+    assert policy.violations == (reason,)
+    assert policy.row_create_outcome().sent is False
+
+
+def test_the_create_binding_accepts_the_captured_value_forms():
+    assert row_create_refusal(_create_fields(MontantHT="1200", Taxe="240", MontantTTC="1440"), EXPECT_7, 22) is None
+    assert row_create_refusal(_create_fields(TauxVetuste="0", MontantVetuste="0"), EXPECT_7, 22) is None
+    assert row_create_refusal(_create_fields(LibRubrique="Main d'oeuvre carrosserie"), EXPECT_7, 22) is None
+    zero_tax = RowCreateExpectation(rubrique="3", ht=Decimal("5000.00"), tva=Decimal("0"))
+    fields = _create_fields(IdRubrique="3", LibRubrique="FOURNITURES CARROSSERIE (R\u00c9CUP\u00c9RABLES)",
+                            MontantHT="5000.00", Taxe="", MontantTTC="5000.00")
+    assert row_create_refusal(fields, zero_tax, 22) is None
+    unlabelled = RowCreateExpectation(rubrique="22", ht=Decimal("1"), tva=Decimal("0"))
+    assert row_create_refusal(_create_fields(IdRubrique="22"), unlabelled, 22) == "ROW_CREATE_LABEL"
+    duplicated = _create_fields() + [("IdMission", "22")]
+    assert row_create_refusal(duplicated, EXPECT_7, 22) == "ROW_CREATE_FIELDS"
+
+
+@pytest.mark.parametrize("text,expected", [
+    (SUCCESS, ("6100001", None)),
+    ('{"isError":false,"statut":"success","IdRapportDefDet":6100001}', ("6100001", None)),
+    ('{"isError":true,"statut":"error","IdRapportDefDet":"6100001"}', (None, "ROW_CREATE_REJECTED")),
+    ('{"isError":"false","statut":"success","IdRapportDefDet":"6100001"}', (None, "ROW_CREATE_REJECTED")),
+    ('{"isError":false,"statut":"success"}', (None, "ROW_CREATE_RESPONSE_UNREADABLE")),
+    ('{"isError":false,"statut":"success","IdRapportDefDet":"61-1"}', (None, "ROW_CREATE_RESPONSE_UNREADABLE")),
+    ('{"isError":false,"statut":"success","IdRapportDefDet":true}', (None, "ROW_CREATE_RESPONSE_UNREADABLE")),
+    ("<html>login</html>", (None, "ROW_CREATE_RESPONSE_UNREADABLE")),
+    ("x" * 5000, (None, "ROW_CREATE_RESPONSE_UNREADABLE")),
+])
+def test_the_create_answer_is_parsed_exactly(text, expected):
+    assert parse_row_create_response(text) == expected
+
+
+def test_a_create_answered_with_an_error_status_never_yields_a_row_id():
+    policy = _in_mission()
+    policy.open_row_window(0, EXPECT_7)
+    decision = policy.decide(_create())
+    policy.note_status(decision.token, 500)
+    policy.note_body(decision.token, SUCCESS)
+    outcome = policy.row_create_outcome()
+    assert outcome.row_id is None and outcome.refusal == "ROW_CREATE_REJECTED"
+
+
+def test_only_the_create_asks_for_its_answer():
+    policy = _in_mission()
+    assert policy.decide(_rows_read()).capture_body is False
+    policy.arm_row(0)
+    assert policy.decide(_dropdown()).capture_body is False
+
+
+def test_the_dropdown_read_is_admitted_once_per_armed_row_only():
+    policy = _in_mission()
+    assert policy.decide(_dropdown()).allow is False  # not armed
+    assert policy.violations == ("XHR_OUTSIDE_WINDOW",)
+    policy = _in_mission()
+    policy.arm_row(0)
+    assert policy.decide(_dropdown()).allow
+    assert policy.decide(_dropdown()).allow is False  # a second one
+    policy = _in_mission()
+    policy.arm_row(0)
+    assert policy.decide(_dropdown(xrw=None)).allow is False
+    policy = _in_mission()
+    policy.arm_row(0)
+    assert policy.decide(_xhr(DROPDOWN, body="IdRubrique=1")).allow is False
+    policy = _in_mission()
+    policy.arm_row(0)
+    policy.open_row_window(0, EXPECT_7)  # the window disarms: only the create from here
+    assert policy.decide(_dropdown()).allow is False
+    assert policy.violations == ("WINDOW_NOT_ROW_CREATE",)
+
+
+def test_a_row_may_be_armed_only_from_a_clean_mission_phase():
+    with pytest.raises(CanaryPolicyError):
+        _at_index().arm_row(0)
+    policy = _in_mission()
+    policy.decide(_create())  # violation
+    with pytest.raises(CanaryPolicyError):
+        policy.arm_row(0)
+
+
+@pytest.mark.parametrize("path", ["/SinAuto_MCMA/expertise/gestionExpert/updateRapportDefDet",
+                                  "/SinAuto_MCMA/expertise/gestionExpert/deleteRapportDefDet"])
+def test_row_edits_and_deletes_are_never_admitted(path):
+    for armed in (False, True):
+        policy = _in_mission()
+        if armed:
+            policy.open_row_window(0, EXPECT_7)
+        assert policy.decide(_xhr(path, body=urlencode(_create_fields(IdRapportDefDet="6100001")))).allow is False
 
 
 def test_row_window_expires():
     clock = Clock()
     policy = _in_mission(_policy(clock, max_window_seconds=5))
-    policy.open_row_window(0)
+    policy.open_row_window(0, EXPECT_7)
     clock.now += 6
-    assert policy.decide(_xhr(SAVE)).allow is False
+    assert policy.decide(_create()).allow is False
     assert policy.violations == ("WINDOW_EXPIRED",)
 
 
 @pytest.mark.parametrize("facts,reason", [
-    (_xhr(SAVE, method="PUT"), "WINDOW_METHOD"),
-    (_xhr(SAVE, method="DELETE"), "WINDOW_METHOD"),
-    (_xhr(SAVE, method="PATCH"), "WINDOW_METHOD"),
-    (_xhr(SAVE, ctype="multipart/form-data; boundary=x", body="--x"), "WINDOW_UPLOAD"),
+    (_xhr(SAVE, method="PUT"), "WINDOW_NOT_ROW_CREATE"),
+    (_xhr(SAVE, method="DELETE"), "WINDOW_NOT_ROW_CREATE"),
+    (_xhr(SAVE, method="GET", body=None, ctype=None), "WINDOW_NOT_ROW_CREATE"),
+    (_xhr(SAVE, ctype="multipart/form-data; boundary=x", body="--x"), "WINDOW_NOT_ROW_CREATE"),
+    (_xhr(SAVE, xrw=None), "WINDOW_NOT_ROW_CREATE"),
+    (_xhr("/SinAuto_MCMA/expertise/gestionExpert/other"), "WINDOW_NOT_ROW_CREATE"),
+    (_xhr("/SinAuto_MCMA/expertise/gestionExpert/soumettreRapport"), "FINAL_ACTION"),
+    (_xhr("/SinAuto_MCMA/expertise/gestionExpert/validerRapport"), "FINAL_ACTION"),
+    (_xhr("/SinAuto_MCMA/expertise/gestionExpert/enregistrer"), "FINAL_ACTION"),
+    (_xhr("/SinAuto_MCMA/expertise/gestionExpert/cloture"), "FINAL_ACTION"),
+    (_xhr("/SinAuto_MCMA/expertise/ged/upload"), "FINAL_ACTION"),
     (_doc("/SinAuto_MCMA/expertise/somewhere"), "UNEXPECTED_NAVIGATION"),
     (_xhr(SAVE, main=False), "SUB_FRAME"),
     (_xhr("/SinAuto_MCMA/expertise/gestionExpert/expertEnregistrerMission"), "FINAL_ENDPOINT"),
@@ -439,7 +643,7 @@ def test_row_window_expires():
 ])
 def test_row_window_still_denies_every_forbidden_shape(facts, reason):
     policy = _in_mission()
-    policy.open_row_window(0)
+    policy.open_row_window(0, EXPECT_7)
     assert policy.decide(facts).allow is False
     assert policy.violations == (reason,)
 
@@ -486,16 +690,22 @@ def test_review_requires_a_clean_mission_phase():
 def test_evidence_never_contains_values_or_identifiers():
     policy = _in_mission()
     policy.decide(_rows_read())
-    policy.open_row_window(0)
+    policy.open_row_window(0, EXPECT_7)
+    created = policy.decide(_create())
+    policy.note_status(created.token, 200)
+    policy.note_body(created.token, SUCCESS)
+    policy.close_row_window()
+    policy.open_row_window(1, EXPECT_7)
     decision = policy.decide(_xhr(SAVE + "?id=4242", body="IdRubrique=3&MontantHT=5000.00&Taxe=0&Plate=11111-A-1"))
     policy.note_status(decision.token, 200)
     text = repr(policy.evidence())
-    for secret in ("11111", "4242", "5000", "Plate=", "A-1", "MCMTEST", "SIN-TEST", "/22"):
+    for secret in ("11111", "4242", "5000", "1200", "6100001", "CARROSSERIE", "Plate=", "A-1", "MCMTEST",
+                   "SIN-TEST", "/22"):
         assert secret not in text
     last = policy.evidence()[-1]
     assert last["body_field_names"] == ["IdRubrique", "MontantHT", "Plate", "Taxe"]
     assert last["body_fields_hash"] and len(last["body_fields_hash"]) == 16
-    assert last["path"] == "/SinAuto_MCMA/expertise/gestionExpert/saveRubriqueRow"
+    assert last["path"] == "/SinAuto_MCMA/expertise/gestionExpert/createRapportDefDet"
     assert last["status"] == 200
     open_record = [r for r in policy.evidence() if r["path"].endswith("gestionExpert-index")][0]
     assert "{v}" in open_record["path"]

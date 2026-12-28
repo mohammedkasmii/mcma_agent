@@ -7,10 +7,14 @@ Two plain HTTP servers run on loopback for each test:
   * the PORTAL replays the captured MCMA flow (search page, four-field
     search, two-ID open with its 302 and selection cookie, index) and
     serves a working mission page: its own script loads the form
-    (getMission) and the saved rows (listeRapportDefDet), Ajouter adds an
-    editing row, the 7th-column checkmark saves it over XHR and reloads
-    the table, and the four golden calculation functions exist. Every save
-    the portal receives is a WRITE and is counted;
+    (getMission) and the saved rows (listeRapportDefDet); Ajouter reads
+    the rubrique dropdown (listeRubriqueFactureDet) and adds an editing
+    row; the 7th-column checkmark posts createRapportDefDet with the eleven
+    captured fields, the portal answers in the captured shape with the new
+    IdRapportDefDet, and the page reloads the table; the four golden
+    calculation functions exist. Every create the portal receives is a
+    WRITE and is counted, and every request it receives is checked against
+    the allowlist -- no final action may ever arrive;
   * the TRAP is a foreign destination; it must receive zero requests.
 
 The canary runs through _run_canary with the portal's loopback host (the
@@ -61,7 +65,17 @@ SEARCH_PAGE = f"{BASE}/frontexpert"
 SEARCH = f"{BASE}/FrontExpert/listeMissions"
 INDEX = f"{BASE}/gestionExpert/index"
 ROWS = f"{BASE}/gestionExpert/listeRapportDefDet"
-SAVE = f"{BASE}/gestionExpert/fixtureSaveRow"  # a fixture path; the canary never names it
+SAVE = f"{BASE}/gestionExpert/createRapportDefDet"
+DROPDOWN = "/SinAuto_MCMA/gestion/reparation/listeRubriqueFactureDet/"
+FAVICON = "/SinAuto_MCMA/public/images/logo-mcma.ico"
+# The portal's dropdown labels as captured (fixture copy, a subset).
+LABELS = {
+    "1": "FOURNITURES CARROSSERIE (ORIGINES)", "2": "FOURNITURES CARROSSERIE (ADAPTABLES) ",
+    "3": "FOURNITURES CARROSSERIE (R\u00c9CUP\u00c9RABLES)", "7": "MAIN D'OEUVRE CARROSSERIE ",
+    "8": "MAIN D''OEUVRE M\u00c9CANIQUE", "12": "MAIN D''OEUVRE PEINTURE ", "16": "PEINTURES ET INGR\u00c9DIENTS",
+}
+CREATE_FIELDS = ["IdRapportDefDet", "LibRubrique", "IdRubrique", "MontantHT", "Taxe", "MontantTTC",
+                 "TauxVetuste", "MontantVetuste", "edit", "delete", "IdMission"]
 SCRIPT = "/SinAuto_MCMA/js/gestionExpert.js"
 # What the real search landing page loads and sends on its own (seen live:
 # the canary stopped in SEARCH on these). Served inert, the browser must
@@ -80,7 +94,8 @@ OPEN = f"{BASE}/gestionExpert/getSinistre/idSinistre/{ID_SINISTRE}/idMission/{ID
 FORM = f"{BASE}/gestionExpert/getMission/idMission/{ID_MISSION}"
 DOSSIER_PLATE, PORTAL_PLATE = "11111-A-1", "11111-A-01"
 MISSION_REF, CLAIM_REF = "MCMTEST00001", "SIN-TEST-0001"
-PLAN = [("3", "5000.00", "0"), ("7", "1200.00", "240.00"), ("12", "600.00", "120.00"), ("16", "840.00", "0")]
+# The supervised test's plan (synthetic values): 2,380.00 HT + 476.00 TVA = 2,856.00 TTC.
+PLAN = [("2", "1000.00", "200.00"), ("7", "900.00", "180.00"), ("12", "480.00", "96.00")]
 
 
 def _row(**overrides) -> dict:
@@ -123,24 +138,38 @@ PAGE_JS = r"""
     });
   }
   function saveRow(tr) {
+    // The captured createRapportDefDet: eleven fields, IdRapportDefDet empty.
     var rub = tr.querySelector('#IdRubrique');
     if (!rub) return;
-    var body = 'IdMission=' + encodeURIComponent(M) + '&IdRubrique=' + encodeURIComponent(rub.value) +
-      '&MontantHT=' + encodeURIComponent(tr.querySelector('#MontantHT').value) +
-      '&Taxe=' + encodeURIComponent(tr.querySelector('#Taxe').value || '0');
+    var ht = tr.querySelector('#MontantHT').value, taxe = tr.querySelector('#Taxe').value;
+    var ttc = (parseFloat(ht || '0') + parseFloat(taxe || '0')).toFixed(2);
+    var label = rub.options[rub.selectedIndex] ? rub.options[rub.selectedIndex].text : '';
+    var fields = [['IdRapportDefDet', ''], ['LibRubrique', label], ['IdRubrique', rub.value], ['MontantHT', ht],
+                  ['Taxe', taxe], ['MontantTTC', ttc], ['TauxVetuste', ''], ['MontantVetuste', ''],
+                  ['edit', ''], ['delete', ''], ['IdMission', M]];
+    var body = fields.map(function (f) { return f[0] + '=' + encodeURIComponent(f[1]); }).join('&');
     tr.innerHTML = '<td>...</td><td></td><td></td><td></td><td></td><td></td><td></td>';
-    xhr('POST', G + 'fixtureSaveRow', body, function () { loadTable(); });
+    xhr('POST', G + 'createRapportDefDet', body, function (s, t) {
+      if (s === 200 && JSON.parse(t).statut === 'success') loadTable();
+    });
   }
   function addRow() {
+    // Ajouter: the editing row's dropdown is read from the portal first.
     if (document.getElementById('MontantHT')) return;
-    var opts = '<option value=""></option>';
-    for (var i = 1; i <= 28; i++) opts += '<option value="' + i + '">R' + i + '</option>';
-    var tr = document.createElement('tr');
-    tr.innerHTML = '<td><select id="IdRubrique">' + opts + '</select></td><td><input id="MontantHT"></td>' +
-      '<td><input id="Taxe"></td><td></td><td></td><td></td><td><a href="#" class="save">OK</a></td>';
-    tr.querySelector('a.save').addEventListener('click', function (e) { e.preventDefault(); saveRow(tr); });
-    var tb = document.querySelector('#RapportDetTable tbody');
-    tb.insertBefore(tr, tb.firstChild);
+    xhr('POST', '/SinAuto_MCMA/gestion/reparation/listeRubriqueFactureDet/', null, function (s, t) {
+      if (s !== 200) return;
+      var opts = '<option value=""></option>';
+      JSON.parse(t).forEach(function (r) {
+        var o = document.createElement('option'); o.value = r.IdRubrique; o.textContent = r.LibRubrique;
+        opts += o.outerHTML;
+      });
+      var tr = document.createElement('tr');
+      tr.innerHTML = '<td><select id="IdRubrique">' + opts + '</select></td><td><input id="MontantHT"></td>' +
+        '<td><input id="Taxe"></td><td></td><td></td><td></td><td><a href="#" class="save">OK</a></td>';
+      tr.querySelector('a.save').addEventListener('click', function (e) { e.preventDefault(); saveRow(tr); });
+      var tb = document.querySelector('#RapportDetTable tbody');
+      tb.insertBefore(tr, tb.firstChild);
+    });
   }
   window.CalculerMontantDommage = function () {};
   window.CalculerMntArrete = function () {};
@@ -283,10 +312,21 @@ class _Portal(_Server):
         self.overrides: dict = {}
         self.search_bodies: list = []
         self.index_background = False
-        self._next = 900
+        self.create_reply: dict = {}
+        self.create_bodies: list = []
+        self.open_at_review: list = []
+        self._next = 6100900
 
     def writes(self) -> list:
         return [entry for entry in self.log if entry == ("POST", SAVE)]
+
+    def unexpected(self) -> list:
+        """Anything the portal received beyond the lookup, the mission
+        page, its reads, the dropdown and the creates -- e.g. a final
+        action, an edit or a delete."""
+        allowed = {("GET", SEARCH_PAGE), ("POST", SEARCH), ("GET", OPEN), ("GET", INDEX), ("GET", SCRIPT),
+                   ("POST", FORM), ("POST", ROWS), ("POST", DROPDOWN), ("POST", SAVE)}
+        return [entry for entry in self.log if entry not in allowed]
 
     def answer(self, method, path, headers, body) -> tuple:
         html_ct = {"Content-Type": "text/html; charset=UTF-8"}
@@ -308,7 +348,9 @@ class _Portal(_Server):
         if (method, path) == ("GET", INDEX):
             if f"SEL={ID_MISSION}" not in (headers.get("Cookie") or ""):
                 return 403, {}, "no selection"
-            return 200, html_ct, (f'<!doctype html><html><head><script src="{SCRIPT}"></script></head>'
+            # The live index declares its favicon; a visible Chromium fetches it itself.
+            return 200, html_ct, (f'<!doctype html><html><head><link rel="icon" href="{FAVICON}">'
+                                  f'<script src="{SCRIPT}"></script></head>'
                                   f'<body data-mission="{ID_MISSION}" data-background='
                                   f'"{1 if self.index_background else 0}"><div id="mission"></div></body></html>')
         if (method, path) == ("GET", SCRIPT):
@@ -321,16 +363,31 @@ class _Portal(_Server):
             if dict(parse_qsl(body)) != {"IdMission": ID_MISSION}:
                 return 400, {}, "bad rows read"
             return 200, html_ct, json.dumps({"aaData": self.saved})
+        if (method, path) == ("POST", DROPDOWN):
+            if not xrw or body:
+                return 400, {}, "bad dropdown read"
+            return 200, html_ct, json.dumps([{"IdRubrique": k, "LibRubrique": v} for k, v in LABELS.items()])
         if (method, path) == ("POST", SAVE):
-            fields = dict(parse_qsl(body))
-            ht, taxe = Decimal(fields["MontantHT"]), Decimal(fields.get("Taxe") or "0")
-            row = {"IdRapportDefDet": str(self._next), "IdRubrique": fields["IdRubrique"],
-                   "LibRubrique": f"LIB {fields['IdRubrique']}", "MontantHT": f"{ht:.4f}", "Taxe": f"{taxe:.4f}",
+            self.create_bodies.append(body)
+            pairs = parse_qsl(body, keep_blank_values=True)
+            if not xrw or [name for name, _ in pairs] != CREATE_FIELDS:
+                return 400, {}, "bad create"
+            fields = dict(pairs)
+            ht, taxe = Decimal(fields["MontantHT"]), Decimal(fields["Taxe"] or "0")
+            row_id = str(self._next)
+            self._next += 1
+            row = {"IdRapportDefDet": row_id, "IdRubrique": fields["IdRubrique"],
+                   "LibRubrique": fields["LibRubrique"], "MontantHT": f"{ht:.4f}", "Taxe": f"{taxe:.4f}",
                    "MontantTTC": f"{ht + taxe:.4f}", "TauxVetuste": ".0000", "MontantVetuste": ".0000"}
             row.update(self.store_override.get(fields["IdRubrique"], {}))
-            self.saved.append(row)
-            self._next += 1
-            return 200, {"Content-Type": "application/json"}, '{"result":"OK"}'
+            reply = {"isError": False, "msg": "Le d\u00e9tail Rapport a \u00e9t\u00e9 cr\u00e9\u00e9 avec succ\u00e8s !",
+                     "statut": "success", "IdRapportDefDet": row_id}
+            reply.update(self.create_reply)
+            if reply["statut"] == "success":
+                self.saved.append(row)
+            return 200, html_ct, json.dumps(reply)
+        if (method, path) == ("GET", FAVICON):
+            return 200, {"Content-Type": "image/x-icon"}, "ico"
         return super().answer(method, path, headers, body)
 
 
@@ -363,6 +420,7 @@ def _canary(portal: _Portal) -> tuple:
     """Runs the canary; returns (outcome, evidence, requested headless flags)."""
     requested: list = []
     browsers: list = []
+    open_at_review: list = []
 
     @asynccontextmanager
     async def launcher(*, headless):
@@ -374,6 +432,9 @@ def _canary(portal: _Portal) -> tuple:
             yield browser
 
     async def on_ready():
+        # The SinAuto window is still open for the employee at review time.
+        pages = [p for c in browsers[0].contexts for p in c.pages]
+        open_at_review.append(len(pages) == 1 and not pages[0].is_closed())
         for context in list(browsers[0].contexts):  # the employee closes the reviewed window
             await context.close()
 
@@ -392,6 +453,7 @@ def _canary(portal: _Portal) -> tuple:
         ), timeout=180)
 
     outcome = asyncio.run(go())
+    portal.open_at_review = open_at_review
     return outcome, evidence[-1], requested
 
 
@@ -407,21 +469,41 @@ def _why(evidence: dict, portal: "_Portal") -> str:
     return f"reason={evidence['reason']} denied={denied} received={portal.log}"
 
 
-def test_the_complete_fill_reaches_review_with_every_row_saved_exactly():
+def test_the_complete_fill_is_verified_and_stops_at_review_with_zero_final_actions():
+    """The supervised plan, end to end in real Chromium: three creates,
+    each bound to the verified mission and its planned row, each answered
+    with a new row id the reloaded table then holds; totals 2,856.00 TTC;
+    READY_FOR_HUMAN_REVIEW with the window still open; and the portal
+    received nothing but the allowlisted requests."""
     with _Portal() as portal:
         outcome, evidence, requested = _canary(portal)
     assert outcome == "READY_FOR_HUMAN_REVIEW", _why(evidence, portal)
     assert requested == [False]  # the visible browser
-    assert evidence["rows_written"] == 4
-    assert len(portal.writes()) == 4
+    assert portal.open_at_review == [True]
+    assert evidence["rows_written"] == 3
+    assert len(portal.writes()) == 3
     assert [(r["IdRubrique"], Decimal(r["MontantHT"]), Decimal(r["Taxe"])) for r in portal.saved] == [
         (r, Decimal(h), Decimal(t)) for r, h, t in PLAN
     ]
+    # option.text drops the portal label's trailing space; the policy compares normalized labels
+    assert [r["LibRubrique"].strip() for r in portal.saved] == [LABELS[r].strip() for r, _, _ in PLAN]
+    assert sum(Decimal(r["MontantTTC"]) for r in portal.saved) == Decimal("2856.00")
+    assert [dict(parse_qsl(b, keep_blank_values=True))["IdMission"] for b in portal.create_bodies] == [ID_MISSION] * 3
+    assert portal.unexpected() == []  # zero final-action, edit or delete requests
     # the DRY_RUN lookup, step for step, before the mission page
     assert _paths(portal)[:4] == [("GET", SEARCH_PAGE), ("POST", SEARCH), ("GET", OPEN), ("GET", INDEX)]
-    window = [r for r in evidence["records"] if r["reason"] == "ROW_WINDOW"]
-    assert [r["row_index"] for r in window] == [0, 1, 2, 3]
-    assert all(r["path"] == SAVE and r["status"] == 200 for r in window)
+    creates = [r for r in evidence["records"] if r["reason"] == "ROW_CREATE"]
+    assert [r["row_index"] for r in creates] == [0, 1, 2]
+    assert all(r["path"] == SAVE and r["status"] == 200 for r in creates)
+    dropdowns = [r for r in evidence["records"] if r["reason"] == "RUBRIQUE_LIST_READ"]
+    assert len(dropdowns) == 3 and all(r["status"] == 200 for r in dropdowns)
+    # the favicon the visible browser asks for is blocked, recorded, and never fatal
+    favicon = [r for r in evidence["records"] if r["reason"] == "FAVICON_DENIED"]
+    assert favicon and all(r["decision"] == "DENY" and r["resource_type"] == "other" for r in favicon), \
+        _why(evidence, portal)
+    assert ("GET", FAVICON) not in _paths(portal)
+    assert not [r for r in evidence["records"]
+                if r["decision"] != "ALLOW" and r["phase"] != "REVIEW" and r["reason"] != "FAVICON_DENIED"]
 
 
 def test_the_search_landing_page_is_inert_and_only_the_exact_search_runs():
@@ -440,10 +522,11 @@ def test_the_search_landing_page_is_inert_and_only_the_exact_search_runs():
     assert received.count(("POST", SEARCH)) == 1
     for path in (SEARCH_PAGE_SCRIPT, SEARCH_PAGE_IMAGE, *BACKGROUND[1:]):
         assert not [entry for entry in received if entry[1] == path], path
-    assert not [r for r in evidence["records"] if r["phase"] == "SEARCH" and r["decision"] != "ALLOW"]
+    assert not [r for r in evidence["records"]
+                if r["phase"] == "SEARCH" and r["decision"] != "ALLOW" and r["reason"] != "FAVICON_DENIED"]
     # ...while the verified mission index ran its real scripts.
     assert ("GET", SCRIPT) in received and ("POST", FORM) in received and ("POST", ROWS) in received
-    assert len(portal.writes()) == 4
+    assert len(portal.writes()) == 3 and portal.unexpected() == []
 
 
 def test_the_index_background_requests_never_reach_the_portal_and_the_fill_completes():
@@ -466,9 +549,9 @@ def test_the_index_background_requests_never_reach_the_portal_and_the_fill_compl
     first_form = next(r for r in evidence["records"] if r["reason"] == "MISSION_FORM_READ")
     assert first_form["status"] == 200 and first_form["t_ms"] >= max(r["t_ms"] for r in tolerated)
     assert not [r for r in evidence["records"]
-                if r["decision"] != "ALLOW" and r["reason"] != "INDEX_INIT_BACKGROUND_DENIED"]
+                if r["decision"] != "ALLOW" and r["reason"] not in ("INDEX_INIT_BACKGROUND_DENIED", "FAVICON_DENIED")]
     assert ("POST", FORM) in received
-    assert len(portal.writes()) == 4
+    assert len(portal.writes()) == 3 and portal.unexpected() == []
     assert [(r["IdRubrique"], Decimal(r["MontantHT"]), Decimal(r["Taxe"])) for r in portal.saved] == [
         (r, Decimal(h), Decimal(t)) for r, h, t in PLAN
     ]
@@ -492,8 +575,9 @@ def test_a_wrong_or_ambiguous_mission_causes_zero_writes(configure, reason):
     assert outcome == "IDENTITY_FAILED", _why(evidence, portal)
     assert evidence["reason"] == reason, _why(evidence, portal)
     assert evidence["rows_written"] == 0
-    assert portal.writes() == []
-    assert not [r for r in evidence["records"] if r["reason"] == "ROW_WINDOW"]
+    assert portal.writes() == [] and portal.create_bodies == []
+    assert not [r for r in evidence["records"] if r["reason"] in ("ROW_CREATE", "RUBRIQUE_LIST_READ")]
+    assert portal.unexpected() == []
     if reason in ("AMBIGUOUS_CANDIDATES", "NO_MATCHING_CANDIDATE"):
         assert _paths(portal) == [("GET", SEARCH_PAGE), ("POST", SEARCH)]  # no mission was ever opened
 
@@ -516,4 +600,25 @@ def test_a_saved_amount_that_differs_from_the_plan_stops_the_fill():
         outcome, evidence, _ = _canary(portal)
     assert outcome == "WRITE_ABORTED", _why(evidence, portal)
     assert evidence["reason"] == "READBACK_SAVED_ROW_MISMATCH", _why(evidence, portal)
-    assert len(portal.writes()) == 2  # rubrique 3, then 7 -- nothing after the mismatch
+    assert len(portal.writes()) == 2  # rubrique 2, then 7 -- nothing after the mismatch
+    assert portal.unexpected() == []
+
+
+def test_a_repair_table_that_is_not_empty_causes_zero_writes():
+    with _Portal() as portal:
+        portal.saved.append({"IdRapportDefDet": "6100001", "IdRubrique": "2", "LibRubrique": LABELS["2"],
+                             "MontantHT": "1000.0000", "Taxe": "200.0000", "MontantTTC": "1200.0000",
+                             "TauxVetuste": ".0000", "MontantVetuste": ".0000"})
+        outcome, evidence, _ = _canary(portal)
+    assert outcome == "WRITE_ABORTED", _why(evidence, portal)
+    assert evidence["reason"] == "REPAIR_TABLE_NOT_EMPTY", _why(evidence, portal)
+    assert portal.writes() == [] and portal.unexpected() == []
+
+
+def test_a_create_the_portal_rejects_stops_the_fill():
+    with _Portal() as portal:
+        portal.create_reply = {"isError": True, "statut": "error"}
+        outcome, evidence, _ = _canary(portal)
+    assert outcome == "WRITE_ABORTED", _why(evidence, portal)
+    assert evidence["reason"] == "READBACK_ROW_CREATE_REJECTED", _why(evidence, portal)
+    assert len(portal.writes()) == 1 and portal.saved == [] and portal.unexpected() == []

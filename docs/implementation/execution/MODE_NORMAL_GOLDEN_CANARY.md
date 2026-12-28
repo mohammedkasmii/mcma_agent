@@ -33,14 +33,30 @@ A **separate production adapter**, not a relaxation of the generic writer.
   - `detect_observed_workflow` and `require_workflow_agreement` (Mode Normal only);
   - the golden `ModeNormalLiveDriver` primitives from `9a2c57c`, in golden order
     (`#VehRepareI` → Ajouter → `#IdRubrique`/`#MontantHT`/`#Taxe` → column-7
-    checkmark), with every primitive's result checked;
+    checkmark), with every primitive's result checked. The checkmark is
+    clicked once: the column click, and the golden JS click only if no create
+    was sent within 2 s (the golden code always did both, which could send a
+    second create);
   - the golden calculation functions.
-- Saved rows are reconciled by `IdRubrique` from the mission's own
-  `listeRapportDefDet` read, never by a rendered label. Every saved row must be
-  a planned rubrique, present once, with exactly the planned HT, Taxe and
-  vétusté, and TTC = HT + Taxe. Rows saved before a save must be unchanged
-  after it. The final check also compares the saved HT, Taxe and TTC sums with
-  the plan, then the portal's own summary (twice).
+- Row persistence follows the live capture of 2026-12-28
+  (`mcma/portal/mode_normal_row_contracts.py`, LIVE_WRITE_EVIDENCE_MATRIX.md):
+  - the repair table must be empty before the first row
+    (`REPAIR_TABLE_NOT_EMPTY`); the canary never edits or deletes a row;
+  - each row's one `createRapportDefDet` must carry the verified `IdMission`,
+    an empty `IdRapportDefDet`, the planned `IdRubrique` with the portal's own
+    dropdown label, and exactly the planned `MontantHT`, `Taxe` and
+    `MontantTTC` = HT + Taxe, with no vétusté. Anything else is never sent;
+  - its answer must be `isError: false`, `statut: "success"` with a new
+    `IdRapportDefDet` (`READBACK_ROW_CREATE_REJECTED` /
+    `READBACK_ROW_CREATE_RESPONSE_UNREADABLE` otherwise);
+  - the reloaded `listeRapportDefDet` must then hold exactly that row id for
+    that rubrique with the planned amounts (`READBACK_ROW_ID_MISMATCH`,
+    `READBACK_SAVED_ROW_MISMATCH`), every earlier row unchanged.
+- Saved rows are reconciled by `IdRubrique` and row id from the mission's own
+  `listeRapportDefDet` read, never by a rendered label. The final check
+  requires exactly the rows this run created (`FINAL_ROW_ID_MISMATCH`),
+  compares the saved HT, Taxe and TTC sums with the plan, then the portal's
+  own summary (twice).
 - `mcma/portal/canary_network.py` is the canary-only network policy:
   - The production entry point takes no host; it is pinned to
     `https://sinauto.mamda-mcma.ma`. (The isolated browser test alone reaches
@@ -62,19 +78,32 @@ A **separate production adapter**, not a relaxation of the generic writer.
     fatal anywhere else (before the index, after the mission is entered,
     inside a row window). Every other unexpected request stays fatal. (Second
     live run: these three stopped the canary at the index, before any write.)
+  - From the verified index on, the visible browser's own favicon fetch of the
+    mission page -- exactly `GET /SinAuto_MCMA/public/images/logo-mcma.ico`,
+    resource type `other`, no query, no body -- is denied (never sent) and
+    recorded as `FAVICON_DENIED`, but not fatal, in every later phase. Any
+    other path or shape, or the same request before the index, stays fatal.
+    (Third live run, 2026-12-28: this favicon aborted mission setup after
+    search and `getMission` succeeded, before any save. Headless Chromium never
+    requests favicons, which is why the earlier rehearsal missed it.)
   - The page's own `getMission` load must be admitted and answered 200
     (otherwise `IDENTITY_FAILED` / `FORM_LOAD_NOT_OBSERVED`), and the form it
     produced must pass the identity and Mode Normal workflow checks before any
     fill.
-  - Final endpoints and charge-split paths are denied at every moment.
+  - Final endpoints, any path naming a final action (`enregistrer`,
+    `valider`, `soumettre`, `cloturer`, a `ged` segment) and charge-split paths
+    are denied at every moment. Enregistrer, Valider, Soumettre, Clôturer and
+    GED stay manual.
   - Before writing, only the DRY_RUN lookup steps, the mission page's own reads
     for the one authorized mission (the empty-body `getMission` form load and
     `listeRapportDefDet` with that `IdMission`) and same-host static
     `script`/`stylesheet`/`image`/`font` GETs are allowed.
-  - The portal's own row-save XHR/fetch is allowed only inside a per-row window.
-    That window opens immediately before the checkmark click and closes right
-    after exact read-back. It allows at most 6 requests in at most 20 s, GET or
-    POST only, from the top-level page only.
+  - Just before a row's Ajouter click the row is armed: one captured rubrique
+    dropdown read (`POST /SinAuto_MCMA/gestion/reparation/listeRubriqueFactureDet/`,
+    no body) is allowed.
+  - The row window opens immediately before the checkmark click and closes
+    right after exact read-back. It allows exactly one `createRapportDefDet`
+    bound as above, within 20 s; any other request in it is a violation.
   - Native calculation gets no window.
   - Any unexpected request, popup, websocket, sub-frame, cross-origin or
     navigation request is a violation, and the run ends in `WRITE_ABORTED`.
@@ -137,7 +166,7 @@ restart with the canary off cannot finish. It then lands on
 
 | Outcome | Meaning | Employee action |
 |---|---|---|
-| `READY_FOR_HUMAN_REVIEW` | Every row read back exactly. Header fields read back. Native calculation ran. Two independent summary reads reconcile TVA and TTC with the plan. | Review the visible browser, then perform the final portal action manually. |
+| `READY_FOR_HUMAN_REVIEW` | Every row created once, confirmed by the portal and read back exactly under its returned row id. Header fields read back. Native calculation ran. Two independent summary reads reconcile TVA and TTC with the plan. The SinAuto window stays open. | Review the visible browser, then perform Enregistrer / Valider / Soumettre / Clôturer manually. |
 | `WRITE_ABORTED` | Any mismatch, violation, cancellation, lease loss or browser close. | If anything was typed, the browser stays open (all network blocked) for up to 30 min. Inspect what was written and correct it manually. |
 | `IDENTITY_FAILED` | No single fully matching mission, a form that disagrees, or a workflow other than Mode Normal -- before any mutation. | None. Nothing was written. |
 
@@ -152,5 +181,5 @@ The runner writes one JSON file per run to
   time, HTTP status, and body field NAMES plus a hash of those names.
 
 It never contains values, cookies, credentials, claimant data or raw bodies.
-The `ROW_WINDOW` records are the input for the next increment's exact
-row-save contract.
+`ROW_CREATE` records show each create's status and body field names (never
+its values or the returned row id).

@@ -6,13 +6,14 @@ MODE_NORMAL_GOLDEN_CANARY.md).
 Why a separate policy exists at all. Every agent-driven context elsewhere
 is exact-contract default-deny (mcma.portal.contracts.evaluate_request).
 The real SinAuto mission page cannot work under that alone: it loads its
-own jQuery/Select2/DataTables/calculation scripts, and the golden row save
-(the 7th-column checkmark, 9a2c57c) fires an AJAX request whose path,
-method and body were never captured (LIVE_WRITE_EVIDENCE_MATRIX.md:
-UNCONFIRMED_NETWORK_DETAIL). The owner explicitly authorized this bounded
-policy for the canary alone; it is never installed by the generic writer,
-DRY_RUN, login, PEC or notification paths, which keep their own guards
-unchanged.
+own jQuery/Select2/DataTables/calculation scripts and fires its own row
+requests. Those row requests were captured live (2026-12-28,
+mcma.portal.mode_normal_row_contracts): the rubrique dropdown read, then
+createRapportDefDet, then the table reload. The canary admits exactly
+those, each bound to the verified mission and the one planned row. The
+owner explicitly authorized this policy for the canary alone; it is never
+installed by the generic writer, DRY_RUN, login, PEC or notification
+paths, which keep their own guards unchanged.
 
 The mission lookup is the DRY_RUN reader's, not a copy of it: while the
 canary is looking the mission up, every document and XHR is decided by an
@@ -29,8 +30,10 @@ mutation, IDENTITY_FAILED):
 
   ALWAYS       the pinned host only (https on the production host; the
                isolated browser test's loopback host over http); final
-               endpoints and charge-split paths denied at every moment; no
-               websocket, no sub-frame request, no popup, no other host.
+               endpoints, any path naming a final action (enregistrer,
+               valider, soumettre, cloturer, a ged segment) and charge-split
+               paths denied at every moment; no websocket, no sub-frame
+               request, no popup, no other host.
   SEARCH       the lookup steps above, each exact and single-use, plus
                same-host static GETs (script/stylesheet/image/font). The
                search landing page is fetched but rendered inert, so its
@@ -43,15 +46,29 @@ mutation, IDENTITY_FAILED):
                INDEX_INIT_BACKGROUND are denied and recorded but NOT fatal.
                They are blocked (never sent) in every phase, and fatal in
                every other phase or shape.
+               From the index on (and in every later phase), the browser's
+               own favicon fetch of the mission page -- exactly
+               GET /SinAuto_MCMA/public/images/logo-mcma.ico, resource type
+               "other", no query, no body, seen live 2026-12-28 -- is denied
+               (never sent) and recorded, but NOT fatal. Only a visible
+               (headed) browser sends it.
   MISSION      the mission page's own reads for the ONE authorized
                candidate -- the empty-body getMission form load and
                listeRapportDefDet with IdMission equal to that candidate --
-               plus same-host static GETs. No other XHR/fetch.
-  ROW_WINDOW   MISSION, plus same-host XHR/fetch from the top-level page,
-               GET/POST only, non-navigation, non-multipart, at most
-               ROW_WINDOW_MAX_REQUESTS requests and ROW_WINDOW_MAX_SECONDS
-               long. Opened for one planned row immediately before its
-               golden checkmark click; closed right after exact read-back.
+               plus same-host static GETs. Once the adapter has ARMED a
+               row (just before its Ajouter click), also ONE captured
+               rubrique dropdown read. No other XHR/fetch.
+  ROW_WINDOW   MISSION, plus exactly ONE createRapportDefDet for the
+               planned row the window was opened for: the captured
+               eleven-field urlencoded body, X-Requested-With, an empty
+               IdRapportDefDet, IdMission equal to the candidate, the
+               planned IdRubrique with the portal's own label, MontantHT,
+               Taxe and MontantTTC equal to the plan, no vetuste. Its
+               response must say success and name the new row id, which
+               the adapter then requires in the reloaded table. At most
+               ROW_WINDOW_MAX_SECONDS long; any other request is denied.
+               updateRapportDefDet and deleteRapportDefDet are never
+               admitted.
   REVIEW       after READY_FOR_HUMAN_REVIEW: same-host static GETs only.
   ABORTED      deny everything.
 
@@ -73,14 +90,23 @@ import json
 import re
 import time
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from enum import Enum
 from typing import Callable, Optional, Sequence
 from urllib.parse import parse_qsl, urlsplit
 
+from mcma.domain.normalize import normalize_text
 from mcma.portal.canonical import canonicalize_request
 from mcma.portal.capabilities import portal_origin
 from mcma.portal.contracts import Decision, RouteContract, evaluate_request
 from mcma.portal.final_endpoints import is_permanently_blocked
+from mcma.portal.mode_normal_row_contracts import (
+    ROW_CREATE_BODY_FIELDS,
+    ROW_CREATE_SUCCESS_STATUT,
+    ROW_LABEL_KEYS,
+    row_create_contract,
+    rubrique_list_contract,
+)
 from mcma.portal.sinauto_contracts import (
     DEFAULT_SINAUTO_HOST,
     mission_saved_rows_contract,
@@ -117,9 +143,110 @@ INDEX_INIT_BACKGROUND = frozenset({
 INDEX_INIT_BACKGROUND_DENIED = "INDEX_INIT_BACKGROUND_DENIED"
 BLOCKED_BACKGROUND_REQUEST = "BLOCKED_BACKGROUND_REQUEST"
 
+# The mission page's favicon, fetched by the (headed) browser itself after
+# the index loads and again later: GET, resource type "other", initiator
+# "other" (live capture, 2026-12-28). Always blocked; its denial is recorded
+# but not fatal once the verified index is loaded. Any other path, method or
+# shape -- or the same request before the index -- stays fatal.
+FAVICON_REQUEST = ("GET", "/SinAuto_MCMA/public/images/logo-mcma.ico")
+FAVICON_DENIED = "FAVICON_DENIED"
+_NON_FATAL_DENIALS = frozenset({INDEX_INIT_BACKGROUND_DENIED, FAVICON_DENIED})
+
 # Charge-split fields are the portal's to compute (BUSINESS_RULES.md B.3).
 # Any request whose path names them is denied in every phase.
 _CHARGE_SPLIT_PATH_MARKERS = ("chargemutuelle", "chargesocietaire", "montantcharge")
+
+# Final dossier actions stay manual. The permanent blocklist names the
+# known endpoints; this also denies, in every phase, any path that merely
+# NAMES a final action, so an endpoint nobody has captured yet (Soumettre)
+# is denied by name as well as by default-deny.
+_FINAL_ACTION_PATH_MARKERS = ("enregistrer", "valider", "soumettre", "soumission", "cloturer", "cloture")
+_FINAL_ACTION_SEGMENTS = frozenset({"ged"})
+FINAL_ACTION = "FINAL_ACTION"
+
+ROW_CREATE = "ROW_CREATE"
+RUBRIQUE_LIST_READ = "RUBRIQUE_LIST_READ"
+ROW_CREATE_RESPONSE_MAX_CHARS = 4096
+_ROW_ID = re.compile(r"^[0-9]{1,12}$")
+_PLAIN_AMOUNT = re.compile(r"^[0-9]{1,12}(\.[0-9]{1,4})?$")
+
+
+@dataclass(frozen=True)
+class RowCreateExpectation:
+    """What the one create of a row window must carry: the planned row."""
+    rubrique: str
+    ht: Decimal
+    tva: Decimal
+
+
+def _plain_amount(raw: str) -> Optional[Decimal]:
+    if not _PLAIN_AMOUNT.match(raw):
+        return None
+    try:
+        return Decimal(raw)
+    except InvalidOperation:
+        return None
+
+
+def row_create_refusal(fields: object, expected: RowCreateExpectation, id_mission: object) -> Optional[str]:
+    """The create body against the planned row: None when every bound
+    value is exactly the plan's, else a fixed reason code. `fields` is the
+    parsed body as (name, value) pairs."""
+    if not isinstance(fields, list) or not all(isinstance(p, tuple) and len(p) == 2 for p in fields):
+        return "ROW_CREATE_FIELDS"
+    names = [name for name, _ in fields]
+    if len(names) != len(set(names)) or set(names) != set(ROW_CREATE_BODY_FIELDS):
+        return "ROW_CREATE_FIELDS"
+    body = dict(fields)
+    if body["edit"] != "" or body["delete"] != "":
+        return "ROW_CREATE_FIELDS"
+    if body["IdMission"] != str(id_mission):
+        return "ROW_CREATE_MISSION"
+    if body["IdRapportDefDet"] != "":
+        return "ROW_CREATE_NOT_NEW"
+    if body["IdRubrique"] != expected.rubrique:
+        return "ROW_CREATE_RUBRIQUE"
+    label_key = ROW_LABEL_KEYS.get(expected.rubrique)
+    if label_key is None or normalize_text(body["LibRubrique"]) != label_key:
+        return "ROW_CREATE_LABEL"
+    ht = _plain_amount(body["MontantHT"])
+    taxe = Decimal("0") if body["Taxe"] == "" and expected.tva == 0 else _plain_amount(body["Taxe"])
+    ttc = _plain_amount(body["MontantTTC"])
+    if ht != expected.ht or taxe != expected.tva or ttc != expected.ht + expected.tva:
+        return "ROW_CREATE_AMOUNT"
+    for name in ("TauxVetuste", "MontantVetuste"):
+        if body[name] != "" and _plain_amount(body[name]) != 0:
+            return "ROW_CREATE_VETUSTE"
+    return None
+
+
+def parse_row_create_response(text: object) -> tuple:
+    """(new row id, None) for the captured success answer, else
+    (None, reason)."""
+    if not isinstance(text, str) or len(text) > ROW_CREATE_RESPONSE_MAX_CHARS:
+        return None, "ROW_CREATE_RESPONSE_UNREADABLE"
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        return None, "ROW_CREATE_RESPONSE_UNREADABLE"
+    if not isinstance(payload, dict):
+        return None, "ROW_CREATE_RESPONSE_UNREADABLE"
+    if payload.get("isError") is not False or payload.get("statut") != ROW_CREATE_SUCCESS_STATUT:
+        return None, "ROW_CREATE_REJECTED"
+    row_id = payload.get("IdRapportDefDet")
+    if isinstance(row_id, int) and not isinstance(row_id, bool):
+        row_id = str(row_id)
+    if not isinstance(row_id, str) or not _ROW_ID.match(row_id):
+        return None, "ROW_CREATE_RESPONSE_UNREADABLE"
+    return row_id, None
+
+
+@dataclass(frozen=True)
+class RowCreateOutcome:
+    sent: bool
+    status: Optional[int]
+    row_id: Optional[str]
+    refusal: Optional[str]
 
 
 class CanaryPhase(Enum):
@@ -259,6 +386,15 @@ class ModeNormalCanaryNetworkPolicy:
         self._candidate: Optional[SinAutoCandidate] = None
         self._form_route: Optional[str] = None
         self._saved_rows_contract = mission_saved_rows_contract(host)
+        self._rubrique_list_contract = rubrique_list_contract(host)
+        self._row_create_contract = row_create_contract(host)
+        self._armed_row: Optional[int] = None
+        self._dropdown_reads = 0
+        self._expected_create: Optional[RowCreateExpectation] = None
+        self._create_sent = False
+        self._create_status: Optional[int] = None
+        self._create_row_id: Optional[str] = None
+        self._create_refusal: Optional[str] = None
         self._phase = CanaryPhase.SEARCH
         self._clock = clock
         self._t0 = clock()
@@ -368,20 +504,43 @@ class ModeNormalCanaryNetworkPolicy:
 
     # -- transitions -----------------------------------------------------
 
-    def open_row_window(self, row_index: int) -> None:
+    def arm_row(self, row_index: int) -> None:
+        """Just before a planned row's Ajouter click: admits the editing
+        row's one rubrique dropdown read."""
+        if self._phase is not CanaryPhase.MISSION or self.has_violation:
+            raise CanaryPolicyError("a row may be armed only from a clean MISSION phase")
+        self._armed_row = row_index
+        self._dropdown_reads = 0
+
+    def open_row_window(self, row_index: int, expected: Optional[RowCreateExpectation] = None) -> None:
+        """`expected` is the planned row the window's one create must
+        carry; without it the window admits no create at all."""
         if self._phase is not CanaryPhase.MISSION:
             raise CanaryPolicyError("a row window may open only from MISSION")
         if self.has_violation:
             raise CanaryPolicyError("a row window may not open after a violation")
         self._phase = CanaryPhase.ROW_WINDOW
+        self._armed_row = None
         self._window_row = row_index
         self._window_opened_at = self._clock()
         self._window_count = 0
+        self._expected_create = expected
+        self._create_sent = False
+        self._create_status = None
+        self._create_row_id = None
+        self._create_refusal = None
 
     def close_row_window(self) -> None:
         if self._phase is CanaryPhase.ROW_WINDOW:
             self._phase = CanaryPhase.MISSION
         self._window_row = None
+        self._armed_row = None
+        self._expected_create = None
+
+    def row_create_outcome(self) -> RowCreateOutcome:
+        """The current window's create: whether it was sent, the portal's
+        status, and the row id its success answer named (or why not)."""
+        return RowCreateOutcome(self._create_sent, self._create_status, self._create_row_id, self._create_refusal)
 
     def enter_review(self) -> None:
         if self._phase is not CanaryPhase.MISSION or self.has_violation:
@@ -391,6 +550,8 @@ class ModeNormalCanaryNetworkPolicy:
     def abort(self) -> None:
         self._phase = CanaryPhase.ABORTED
         self._window_row = None
+        self._armed_row = None
+        self._expected_create = None
         self._lookup.close()
 
     # -- the decision ----------------------------------------------------
@@ -414,13 +575,14 @@ class ModeNormalCanaryNetworkPolicy:
         self._append(record)
         if (
             not allowed and self._phase not in (CanaryPhase.REVIEW, CanaryPhase.ABORTED)
-            and reason != INDEX_INIT_BACKGROUND_DENIED
+            and reason not in _NON_FATAL_DENIALS
         ):
             self._violations.append(reason)
         self._last_record = record
         if not (allowed and isinstance(lookup, PolicyDecision)):
             lookup = PolicyDecision(False)
-        return PolicyDecision(allowed, lookup.redirect_to, record, inert=lookup.inert)
+        return PolicyDecision(allowed, lookup.redirect_to, record, inert=lookup.inert,
+                              capture_body=allowed and reason == ROW_CREATE)
 
     def _evaluate(self, facts: RequestFacts) -> tuple:
         """(allowed, reason, path, lookup decision or None). Only a lookup
@@ -457,6 +619,8 @@ class ModeNormalCanaryNetworkPolicy:
             return False, "CHARGE_SPLIT", path, None
         if self._phase is CanaryPhase.ABORTED:
             return False, "ABORTED", path, None
+        if self._is_page_favicon(facts, path):
+            return False, FAVICON_DENIED, path, None
         if not facts.is_main_frame:
             return False, "SUB_FRAME", path, None
         method = (facts.method or "").upper()
@@ -469,6 +633,11 @@ class ModeNormalCanaryNetworkPolicy:
             ):
                 return False, INDEX_INIT_BACKGROUND_DENIED, path, None
             return False, BLOCKED_BACKGROUND_REQUEST, path, None
+        lowered = path.lower()
+        if any(marker in lowered for marker in _FINAL_ACTION_PATH_MARKERS) or (
+            _FINAL_ACTION_SEGMENTS & set(lowered.split("/"))
+        ):
+            return False, FINAL_ACTION, path, None
 
         # Same-host static resources: allowed in every live phase.
         if (
@@ -486,6 +655,9 @@ class ModeNormalCanaryNetworkPolicy:
             reason = self._mission_read(facts, method)
             if reason is not None:
                 return True, reason, path, None
+        if self._phase is CanaryPhase.MISSION and self._armed_row is not None and self._dropdown_read(facts, method):
+            self._dropdown_reads += 1
+            return True, RUBRIQUE_LIST_READ, path, None
 
         if self._phase is CanaryPhase.SEARCH:
             decision = self._lookup.decide(facts)
@@ -543,22 +715,74 @@ class ModeNormalCanaryNetworkPolicy:
             return None
         return "MISSION_SAVED_ROWS_READ"
 
+    def _is_page_favicon(self, facts: RequestFacts, path: str) -> bool:
+        """The exact favicon fetch, once the verified index is loaded. Not
+        tied to a frame: the browser issues it for the page itself, and it
+        is denied either way."""
+        if not (self._lookup.index_loaded or self._phase is not CanaryPhase.SEARCH):
+            return False
+        if ((facts.method or "").upper(), path) != FAVICON_REQUEST:
+            return False
+        if facts.resource_type != "other" or facts.is_navigation or facts.post_data:
+            return False
+        try:
+            return not urlsplit(facts.url).query
+        except ValueError:
+            return False
+
+    def _dropdown_read(self, facts: RequestFacts, method: str) -> bool:
+        """The captured rubrique dropdown read, once per armed row:
+        POST, X-Requested-With, no query, no content type, no body."""
+        if (
+            self._dropdown_reads >= 1 or facts.is_navigation or facts.resource_type not in WINDOW_RESOURCE_TYPES
+            or method != "POST" or facts.requested_with != "XMLHttpRequest" or facts.post_data
+            or facts.content_type
+        ):
+            return False
+        try:
+            if urlsplit(facts.url).query:
+                return False
+        except ValueError:
+            return False
+        canonical = canonicalize_request(raw_url=facts.url, raw_method=method, raw_content_type=None, raw_body=None)
+        return canonical is not None and evaluate_request(
+            canonical, (self._rubrique_list_contract,), self._host) is Decision.ALLOW
+
     def _evaluate_window(self, facts: RequestFacts, method: str) -> tuple:
+        """Exactly one create, bound to the planned row; nothing else."""
         if facts.is_navigation or facts.resource_type == "document":
             return False, "UNEXPECTED_NAVIGATION"
         if facts.resource_type not in WINDOW_RESOURCE_TYPES:
             return False, "WINDOW_NON_XHR"
-        if method not in WINDOW_METHODS:
-            return False, "WINDOW_METHOD"
-        ctype = (facts.content_type or "").split(";")[0].strip().lower()
-        if ctype.startswith("multipart/"):
-            return False, "WINDOW_UPLOAD"
         if self._clock() - self._window_opened_at > self._max_window_seconds:
             return False, "WINDOW_EXPIRED"
-        if self._window_count >= self._max_window_requests:
+        expected = self._expected_create
+        if expected is None or self._candidate is None:
+            return False, "WINDOW_NOT_ARMED"
+        if self._window_count >= 1:
             return False, "WINDOW_CAP"
+        try:
+            query = urlsplit(facts.url).query
+        except ValueError:
+            return False, "WINDOW_NOT_ROW_CREATE"
+        canonical = canonicalize_request(
+            raw_url=facts.url, raw_method=method, raw_content_type=facts.content_type, raw_body=facts.post_data,
+        )
+        if (
+            method != "POST" or query or facts.requested_with != "XMLHttpRequest" or canonical is None
+            or evaluate_request(canonical, (self._row_create_contract,), self._host) is not Decision.ALLOW
+        ):
+            return False, "WINDOW_NOT_ROW_CREATE"
+        try:
+            fields = parse_qsl(facts.post_data or "", keep_blank_values=True, strict_parsing=True)
+        except ValueError:
+            return False, "ROW_CREATE_FIELDS"
+        refusal = row_create_refusal(fields, expected, self._candidate.id_mission)
+        if refusal is not None:
+            return False, refusal
         self._window_count += 1
-        return True, "ROW_WINDOW"
+        self._create_sent = True
+        return True, ROW_CREATE
 
     # -- evidence bookkeeping ---------------------------------------------
 
@@ -574,6 +798,21 @@ class ModeNormalCanaryNetworkPolicy:
             record.status = status
             if record.reason == "MISSION_FORM_READ" and record.decision == "ALLOW" and status == 200:
                 self._form_read_completed = True
+            if record.reason == ROW_CREATE and record.decision == "ALLOW":
+                self._create_status = status
+
+    def note_body(self, record: object, text: object) -> None:
+        """The admitted create's answer (asked for by capture_body). Kept
+        in memory for the adapter only -- never in evidence."""
+        if not (isinstance(record, EvidenceRecord) and record.reason == ROW_CREATE and record.decision == "ALLOW"):
+            return
+        if self._create_row_id is not None or self._create_refusal is not None:
+            return
+        row_id, refusal = parse_row_create_response(text)
+        if self._create_status != 200:
+            refusal = refusal or "ROW_CREATE_REJECTED"
+            row_id = None
+        self._create_row_id, self._create_refusal = row_id, refusal
 
 
 # --------------------------------------------------------------------- #

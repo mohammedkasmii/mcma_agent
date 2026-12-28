@@ -3,7 +3,9 @@ captured SinAuto MCMA flow (sanitized, synthetic values only).
 
 Every request -- the search page, the canary's own search and saved-row
 reads, the mission open and its 302, the index, the page's own form and
-table loads, and the portal's row save fired by the checkmark -- goes
+table loads, the rubrique dropdown read fired by Ajouter and the
+createRapportDefDet fired by the checkmark, in the shapes captured live
+(mcma.portal.mode_normal_row_contracts) -- goes
 through the REAL installed route handler (the guard shared with the DRY_RUN
 reader). The fake answers route.fetch(max_redirects=0) from a small
 in-memory portal and records every request the portal actually received,
@@ -41,7 +43,20 @@ SEARCH_PAGE = "/SinAuto_MCMA/expertise/frontexpert"
 SEARCH = "/SinAuto_MCMA/expertise/FrontExpert/listeMissions"
 INDEX = "/SinAuto_MCMA/expertise/gestionExpert/index"
 ROWS = "/SinAuto_MCMA/expertise/gestionExpert/listeRapportDefDet"
-SAVE = "/SinAuto_MCMA/expertise/gestionExpert/fixtureSaveRow"  # a fixture path; the canary never names it
+SAVE = "/SinAuto_MCMA/expertise/gestionExpert/createRapportDefDet"
+DROPDOWN = "/SinAuto_MCMA/gestion/reparation/listeRubriqueFactureDet/"
+FAVICON = "/SinAuto_MCMA/public/images/logo-mcma.ico"
+UPDATE = "/SinAuto_MCMA/expertise/gestionExpert/updateRapportDefDet"
+DELETE = "/SinAuto_MCMA/expertise/gestionExpert/deleteRapportDefDet"
+# The portal's dropdown labels, as captured (fixture copy).
+LABELS = {
+    "1": "FOURNITURES CARROSSERIE (ORIGINES)", "2": "FOURNITURES CARROSSERIE (ADAPTABLES) ",
+    "3": "FOURNITURES CARROSSERIE (R\u00c9CUP\u00c9RABLES)", "7": "MAIN D'OEUVRE CARROSSERIE ",
+    "8": "MAIN D''OEUVRE M\u00c9CANIQUE", "9": "MONTANT TOTAL", "11": "FOURNITURES PEINTURE ET INGR\u00c9DIENT (ADAPTABLES) ",
+    "12": "MAIN D''OEUVRE PEINTURE ", "16": "PEINTURES ET INGR\u00c9DIENTS", "28": "MAIN D'OEUVRE \u00c9L\u00c9CTRIQUE",
+}
+CREATE_FIELDS = ("IdRapportDefDet", "LibRubrique", "IdRubrique", "MontantHT", "Taxe", "MontantTTC",
+                 "TauxVetuste", "MontantVetuste", "edit", "delete", "IdMission")
 ID_SINISTRE = "4810275"
 ID_MISSION = "5193346"
 OPEN = (f"/SinAuto_MCMA/expertise/gestionExpert/getSinistre/idSinistre/{ID_SINISTRE}"
@@ -75,7 +90,7 @@ def api_amount(value) -> str:
 
 def saved_row(row_id: int, rubrique: str, ht, taxe, *, ttc=None, vetuste="0") -> dict:
     ht, taxe = Decimal(ht), Decimal(taxe)
-    return {"IdRapportDefDet": str(row_id), "IdRubrique": rubrique, "LibRubrique": f"LIB {rubrique}",
+    return {"IdRapportDefDet": str(row_id), "IdRubrique": rubrique, "LibRubrique": LABELS.get(rubrique, rubrique),
             "MontantHT": api_amount(ht), "Taxe": api_amount(taxe),
             "MontantTTC": api_amount(ht + taxe if ttc is None else Decimal(ttc)),
             "TauxVetuste": ".0000", "MontantVetuste": api_amount(vetuste)}
@@ -96,6 +111,9 @@ class Portal:
         self.store_override: dict = {}    # rubrique -> dict of field overrides when saved
         self.drop_save = False
         self.on_save = None               # callable(portal) after a stored save
+        self.create_reply: dict = {}      # merged into the create's success answer
+        self.create_status = 200
+        self.create_bodies: list = []
 
     def answer(self, method: str, url: str, body: Optional[str]) -> tuple:
         path = urlsplit(url).path
@@ -117,17 +135,25 @@ class Portal:
             if self.saved_rows_body is not None:
                 return 200, html, self.saved_rows_body
             return 200, html, json.dumps({"aaData": self.saved})
+        if (method, path) == ("POST", DROPDOWN):
+            return 200, html, json.dumps([{"IdRubrique": k, "LibRubrique": v} for k, v in LABELS.items()])
         if (method, path) == ("POST", SAVE):
-            if not self.drop_save:
-                fields = dict(parse_qsl(body or ""))
+            self.create_bodies.append(body)
+            row_id = str(self.next_row_id)
+            self.next_row_id += 1
+            if self.create_status == 200 and not self.drop_save:
+                fields = dict(parse_qsl(body or "", keep_blank_values=True))
                 rubrique = fields["IdRubrique"]
-                row = saved_row(self.next_row_id, rubrique, fields["MontantHT"], fields.get("Taxe") or "0")
+                row = saved_row(int(row_id), rubrique, fields["MontantHT"], fields.get("Taxe") or "0")
+                row["LibRubrique"] = fields["LibRubrique"]
                 row.update(self.store_override.get(rubrique, {}))
                 self.saved.append(row)
-                self.next_row_id += 1
                 if self.on_save is not None:
                     self.on_save(self)
-            return 200, {"content-type": "application/json"}, '{"result":"OK"}'
+            reply = {"isError": False, "msg": "Le d\u00e9tail Rapport a \u00e9t\u00e9 cr\u00e9\u00e9 avec succ\u00e8s !",
+                     "statut": "success", "IdRapportDefDet": row_id}
+            reply.update(self.create_reply)
+            return self.create_status, html, json.dumps(reply)
         return 404, {"content-type": "text/plain"}, "not found"
 
     def writes(self) -> list:
@@ -152,6 +178,9 @@ class FakeRequest:
 class FakeAPIResponse:
     def __init__(self, status, headers, body):
         self.status, self.headers, self.body = status, headers, body
+
+    async def text(self):
+        return self.body
 
 
 class FakeRoute:
@@ -208,8 +237,13 @@ class FakePage:
         self.totals_override: Optional[dict] = None
         self.ajouter_request = False
         self.calc_request = False
-        self.save_requests = 1
+        self.save_requests = 1              # creates sent per checkmark click
         self.on_checkmark = None
+        self.dropdown_requests = 1          # dropdown reads sent by Ajouter
+        self.checkmark_column_works = True  # golden Method A
+        self.create_body_overrides: dict = {}
+        self.page_requests: list = []       # (method, path) the page itself sends after Ajouter
+        self.favicon = False                # the headed browser's favicon fetch, as captured
 
     # -- the network, through the real handler --
     async def send(self, url, method="GET", rtype="xhr", *, navigation=False, headers=None, body=None, frame=None):
@@ -245,10 +279,16 @@ class FakePage:
             route = await self.send(ORIGIN + FORM, "POST", headers={"X-Requested-With": "XMLHttpRequest"})
             if route.outcome == "fulfill" and route.fulfilled[0] == 200:
                 self.dom_form = dict(self.portal.form)
+        if self.favicon:
+            await self.send_favicon()
         await self.send(ORIGIN + ROWS, "POST", headers={
             "X-Requested-With": "XMLHttpRequest",
             "content-type": "application/x-www-form-urlencoded; charset=UTF-8"},
             body=f"IdMission={ID_MISSION}")
+
+    async def send_favicon(self):
+        """As captured: GET, resource type "other", no frame of its own."""
+        await self.send(ORIGIN + FAVICON, "GET", "other", headers={"Referer": ORIGIN + INDEX})
 
     async def _fetch_script(self, url, body, ctype):
         headers = {"X-Requested-With": "XMLHttpRequest"}
@@ -321,6 +361,12 @@ class FakeDriver:
 
     async def click_ajouter(self):
         self.page.calls.append("ajouter")
+        for _ in range(self.page.dropdown_requests):
+            await self.page.send(ORIGIN + DROPDOWN, "POST", headers={"X-Requested-With": "XMLHttpRequest"})
+        for method, path in self.page.page_requests:
+            await self.page.send(ORIGIN + path, method, headers={
+                "X-Requested-With": "XMLHttpRequest", "content-type": "application/x-www-form-urlencoded"},
+                body="IdRapportDefDet=1")
         if self.page.ajouter_request:
             await self.page.send(ORIGIN + "/SinAuto_MCMA/expertise/gestionExpert/addRow", "POST",
                                  headers={"X-Requested-With": "XMLHttpRequest"}, body="x=1")
@@ -344,20 +390,46 @@ class FakeDriver:
             self.page.fields[selector] = value
         return True
 
-    async def click_row_checkmark(self):
+    async def click_checkmark_column(self):
         page = self.page
         page.calls.append("checkmark")
+        if page.favicon and page.calls.count("checkmark") == 1:
+            await page.send_favicon()  # the capture's second fetch, later in the page's life
         if page.on_checkmark is not None:
             await page.on_checkmark(page)
-        e = page.editing or {}
-        body = urlencode({"IdMission": ID_MISSION, "IdRubrique": e.get("rubrique") or "",
-                          "MontantHT": e.get("ht") or "", "Taxe": e.get("taxe") or "0"})
+        if page.checkmark_column_works:
+            await self._save_editing_row()
+
+    async def click_checkmark_js(self):
+        self.page.calls.append("checkmark_js")
+        await self._save_editing_row()
+        return True
+
+    async def _save_editing_row(self):
+        """The portal's own checkmark handler: one createRapportDefDet with
+        the captured fields, then the table reload."""
+        page = self.page
+        e = page.editing
+        if e is None:
+            return
+        ht = Decimal(e.get("ht") or "0")
+        taxe = Decimal(e.get("taxe") or "0")
+        fields = {"IdRapportDefDet": "", "LibRubrique": LABELS.get(e.get("rubrique") or "", ""),
+                  "IdRubrique": e.get("rubrique") or "", "MontantHT": e.get("ht") or "",
+                  "Taxe": e.get("taxe") or "", "MontantTTC": str(ht + taxe), "TauxVetuste": "",
+                  "MontantVetuste": "", "edit": "", "delete": "", "IdMission": ID_MISSION}
+        for name, value in page.create_body_overrides.items():  # None removes a field
+            if value is None:
+                fields.pop(name, None)
+            else:
+                fields[name] = value
+        body = urlencode([(name, fields[name]) for name in fields])
         saved = False
         for _ in range(page.save_requests):
             route = await page.send(ORIGIN + SAVE, "POST", headers={
                 "X-Requested-With": "XMLHttpRequest",
                 "content-type": "application/x-www-form-urlencoded; charset=UTF-8"}, body=body)
-            saved = saved or route.outcome == "fulfill"
+            saved = saved or (route.outcome == "fulfill" and route.fulfilled[0] == 200)
         if saved:
             page.editing = None
             # the table's success callback reloads it

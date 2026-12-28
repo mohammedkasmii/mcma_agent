@@ -23,23 +23,29 @@ What it reuses, unchanged:
     (#VehRepareI -> Ajouter -> #IdRubrique/#MontantHT/#Taxe with the event
     cascade -> column-7 checkmark), but with EVERY primitive's result
     checked -- the golden composite discards them, which a supervised
-    production canary cannot;
+    production canary cannot. The checkmark is clicked ONCE (the column
+    click; the golden JS click only if no create was sent), never both;
   - native calculation: the golden TRIGGER_CALCULATIONS_JS, after a
     read-only presence probe of the four golden functions.
 
-Saved rows are reconciled by IdRubrique, never by a rendered label: the
-mission's own listeRapportDefDet read (the data the page's #RapportDetTable
-shows) is the only source, and every saved row must be a planned rubrique
-present once, with exactly the planned HT, Taxe and vetuste and
-TTC = HT + Taxe.
+Row persistence is the captured live flow (mcma.portal.
+mode_normal_row_contracts): the repair table must be EMPTY before the
+first row; each row's one createRapportDefDet is bound by the network
+policy to the verified mission and the planned rubrique and amounts; its
+success answer names the new IdRapportDefDet, and the reloaded table must
+then hold exactly that row id for that rubrique with the planned amounts,
+every earlier row unchanged. Saved rows are reconciled by IdRubrique and
+row id, never by a rendered label: the mission's own listeRapportDefDet
+read is the only source.
 
-What it never does: click Valider/Cloture/Enregistrer/GED (absent by
-construction, and the final endpoints are denied by the network policy at
-every moment); write #MontantChargeMutuelle/#MontantChargeSocietaire (only
-read). The only requests it issues itself are the DRY_RUN reader's exact
-reads (the search and listeRapportDefDet for the one authorized mission);
-every request in a row window is the portal's own, fired by its own
-checkmark handler.
+What it never does: click Enregistrer/Valider/Soumettre/Cloturer/GED
+(absent by construction, and final endpoints and final-action paths are
+denied by the network policy at every moment); edit or delete a saved row;
+write #MontantChargeMutuelle/#MontantChargeSocietaire (only read). The
+only requests it issues itself are the DRY_RUN reader's exact reads (the
+search and listeRapportDefDet for the one authorized mission); the row
+requests are the portal's own, fired by its own Ajouter and checkmark
+handlers.
 
 Outcomes: READY_FOR_HUMAN_REVIEW only when every planned row reads back
 exactly once with exact amounts, every planned header field reads back,
@@ -64,11 +70,12 @@ from typing import Awaitable, Callable, Optional
 from mcma.domain.enums import RepairWorkflow
 from mcma.domain.rubriques import MODE_NORMAL_TVA_RATES
 from mcma.portal.browser import launch_browser
-from mcma.portal.canary_network import ModeNormalCanaryNetworkPolicy, install_canary_guard
+from mcma.portal.canary_network import ModeNormalCanaryNetworkPolicy, RowCreateExpectation, install_canary_guard
 from mcma.portal.capabilities import LeaseHandle, portal_origin
 from mcma.portal.identity import ExpectedIdentity
 from mcma.portal.interception import hardened_context_options
 from mcma.portal.mission import detect_observed_workflow, require_workflow_agreement
+from mcma.portal.mode_normal_row_contracts import ROW_LABEL_KEYS
 from mcma.portal.mode_normal_live import (
     ID_RUBRIQUE_SELECTOR,
     MONTANT_HT_SELECTOR,
@@ -103,6 +110,10 @@ CANARY_RUBRIQUE_VALUES = frozenset(r.value for r in MODE_NORMAL_TVA_RATES)
 ABORT_HOLD_SECONDS = 30 * 60
 READBACK_ATTEMPTS = 8
 READBACK_INTERVAL_MS = 500
+# How long the column click is given to send the row's create before the
+# golden JS click is tried instead (never both when the first one worked).
+CHECKMARK_SEND_POLLS = 20
+CHECKMARK_SEND_POLL_MS = 100
 # The mission page loads its form with its own script after the index
 # document; the four identity fields are awaited for at most this many
 # polls (READBACK_INTERVAL_MS apart) before the identity check runs.
@@ -254,6 +265,8 @@ def canary_precondition_refusal(
     for intent in writer_plan.row_intents:
         if intent.rubrique_id.value not in CANARY_RUBRIQUE_VALUES:
             return "RUBRIQUE_OUTSIDE_TVA_PROFILE"
+        if intent.rubrique_id.value not in ROW_LABEL_KEYS:
+            return "RUBRIQUE_LABEL_NOT_CAPTURED"
         if intent.ht.is_negative or intent.tva.is_negative or intent.ht.amount <= 0:
             return "ROW_AMOUNT_INVALID"
         rate = next(r for k, r in MODE_NORMAL_TVA_RATES.items() if k.value == intent.rubrique_id.value)
@@ -300,6 +313,8 @@ class _Run:
         self.candidate: Optional[SinAutoCandidate] = None
         self.rows_written = 0
         self.mutated = False
+        # rubrique -> the IdRapportDefDet the portal named for this run's create
+        self.created: dict = {}
 
     def guard(self) -> None:
         if self.closed.is_set():
@@ -354,13 +369,27 @@ class _Run:
 
     # -- saved rows, by IdRubrique ---------------------------------------
 
-    async def saved_rows(self) -> dict:
+    async def _raw_saved_rows(self) -> tuple:
         assert self.candidate is not None
         try:
-            rows = await fetch_saved_rows(self.page, self.origin, self.candidate.id_mission)
+            return await fetch_saved_rows(self.page, self.origin, self.candidate.id_mission)
         except Exception:
             raise CanaryAbort("SAVED_ROWS_UNREADABLE") from None
-        return reconcile_saved_rows(rows, self.plan)
+
+    async def saved_rows(self) -> dict:
+        return reconcile_saved_rows(await self._raw_saved_rows(), self.plan)
+
+    async def require_empty_table(self) -> None:
+        """The fill starts from an empty repair table: never on top of rows
+        someone (or an earlier attempt) already saved."""
+        await self.lease()
+        self.guard()
+        if await self._raw_saved_rows() != ():
+            raise CanaryAbort("REPAIR_TABLE_NOT_EMPTY")
+
+    def _require_only_created(self, rows: dict, reason: str) -> None:
+        if {r: row.row_id for r, row in rows.items()} != self.created:
+            raise CanaryAbort(reason)
 
     # -- one row ---------------------------------------------------------
 
@@ -370,14 +399,16 @@ class _Run:
         self.guard()
         await self.recheck_identity()
         before = await self.saved_rows()
-        if rubrique in before:
-            return  # already saved with exact amounts -- no mutation
+        # exactly the rows this run created, each under the id the portal named
+        self._require_only_created(before, "ROW_SET_CHANGED")
         self.guard()
 
         # Golden order (ModeNormalLiveDriver.add_rubrique_row), every step checked.
         self.mutated = True
         if not await self.driver.ensure_vehicle_repairable():
             raise CanaryAbort("VEH_REPARE_UNAVAILABLE")
+        self.guard()
+        self.policy.arm_row(index)
         await self.driver.click_ajouter()
         self.guard()
         counts = await self.evaluate(EDITING_ROW_COUNT_JS, reason="EDITING_ROW_UNREADABLE")
@@ -405,23 +436,50 @@ class _Run:
             raise CanaryAbort("EDITING_TAXE_MISMATCH")
 
         await self.lease()
-        self.policy.open_row_window(index)
+        self.guard()
+        self.policy.open_row_window(
+            index, RowCreateExpectation(rubrique=rubrique, ht=intent.ht.amount, tva=intent.tva.amount))
         try:
-            await self.driver.click_row_checkmark()
-            await self._await_exact_readback(intent, before)
+            await self._click_checkmark_once()
+            row_id = await self._await_exact_readback(intent, before)
         finally:
             self.policy.close_row_window()
         self.guard()
+        self.created[rubrique] = row_id
         self.rows_written += 1
         await self.lease()
 
-    async def _await_exact_readback(self, intent, before: dict) -> None:
-        """The new row must appear exactly once with exact amounts, every
-        row saved before must be unchanged (same row id, same amounts), and
-        nothing else may appear."""
+    async def _click_checkmark_once(self) -> None:
+        """The golden column click; the golden JS click only when that one
+        sent no create. A second create is never sent: the policy admits
+        one per window and a second attempt is a violation."""
+        await self.driver.click_checkmark_column()
+        for _ in range(CHECKMARK_SEND_POLLS):
+            self.guard()
+            if self.policy.row_create_outcome().sent:
+                return
+            await self.page.wait_for_timeout(CHECKMARK_SEND_POLL_MS)
+        self.guard()
+        await self.driver.click_checkmark_js()
+
+    async def _await_exact_readback(self, intent, before: dict) -> str:
+        """The create must have been answered with success and a new row
+        id; that row id must then appear exactly once, for this rubrique,
+        with exact amounts; every row saved before must be unchanged (same
+        row id, same amounts), and nothing else may appear. Returns the
+        verified row id."""
         rubrique = intent.rubrique_id.value
         for attempt in range(self.readback_attempts):
             self.guard()
+            outcome = self.policy.row_create_outcome()
+            if outcome.refusal is not None:
+                raise CanaryAbort(f"READBACK_{outcome.refusal}")
+            if outcome.status is not None and outcome.status != 200:
+                raise CanaryAbort("READBACK_ROW_CREATE_REJECTED")
+            if outcome.row_id is None:
+                if attempt + 1 < self.readback_attempts:
+                    await self.page.wait_for_timeout(self.readback_interval_ms)
+                continue
             try:
                 after = await self.saved_rows()
             except CanaryAbort as exc:
@@ -433,9 +491,11 @@ class _Run:
             if rubrique in after:
                 if set(after) != set(before) | {rubrique}:
                     raise CanaryAbort("READBACK_ROW_SET_CHANGED")
+                if after[rubrique].row_id != outcome.row_id:
+                    raise CanaryAbort("READBACK_ROW_ID_MISMATCH")
                 counts = await self.evaluate(EDITING_ROW_COUNT_JS, reason="EDITING_ROW_UNREADABLE")
                 if isinstance(counts, dict) and counts.get("ht") == 0 and counts.get("rub") == 0:
-                    return
+                    return outcome.row_id
             if attempt + 1 < self.readback_attempts:
                 await self.page.wait_for_timeout(self.readback_interval_ms)
         raise CanaryAbort("READBACK_ROW_NOT_PERSISTED")
@@ -487,7 +547,9 @@ class _Run:
         expected_ttc = expected_ht + expected_tva
         first = await self.evaluate(READ_TOTALS_JS, reason="SUMMARY_UNREADABLE")
         self.guard()
-        refusal = saved_totals_refusal(await self.saved_rows(), self.plan)
+        final_rows = await self.saved_rows()
+        self._require_only_created(final_rows, "FINAL_ROW_ID_MISMATCH")
+        refusal = saved_totals_refusal(final_rows, self.plan)
         if refusal is not None:
             raise CanaryAbort(refusal)
         second = await self.evaluate(READ_TOTALS_JS, reason="SUMMARY_UNREADABLE")
@@ -648,6 +710,7 @@ async def _run_canary(
 
             # -- 2. rows, golden sequence, exact read-back by IdRubrique --
             on_phase(PHASE_WRITING)
+            await run.require_empty_table()
             for index, intent in enumerate(writer_plan.row_intents):
                 await run.write_row(index, intent)
             # -- 3. approved header fields --

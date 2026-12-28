@@ -50,7 +50,7 @@ substring* and `UNCONFIRMED_NETWORK_DETAIL` for everything else about it.
 | `CalculerMontantDommage` / `CalculerMntArrete` / `CalculerMontantTTC` / `CalculerMontantVetuste` invoked, plus the 10-selector event sweep | `LIVE_TESTED_DOM_BEHAVIOR` |
 | Summary selectors `#MontantReparation`, `#MontantArrete`, `#BaseIndemnite`, ... | `LIVE_TESTED_DOM_BEHAVIOR` (read) |
 | **`/SinAuto_MCMA/expertise/gestionExpert/createRapportDefDet` configured as the table's save URL** | `PORTAL_SOURCE_EVIDENCE` |
-| Actual row write request, method, content type, complete body and response schema | `UNCONFIRMED_NETWORK_DETAIL` |
+| Actual row write request, method, content type, complete body and response schema | `UNCONFIRMED_NETWORK_DETAIL` in the golden commit; now `MANUAL_NETWORK_CAPTURE` (see "row-write evidence (2026-12-28)" below) |
 | `#normal_row_<tempId>`, `#IdRubrique_<tempId>`, `#MontantHT_<tempId>` | `MOCK_ONLY` |
 
 The previous audit called the whole Mode Normal row lifecycle
@@ -85,8 +85,9 @@ not business rules.
 
 ## Still genuinely unconfirmed
 
-1. The request and response for each row persistence call, including whether
-   the source-configured Mode Normal save URL succeeds.
+1. The request and response for each Garage Conventionné row persistence
+   call. (Mode Normal create, update and delete were captured 2026-12-28;
+   see below.)
 2. Category-specific TVA, vétusté and validation rules beyond the approved
    business rules and the individual observed examples.
 
@@ -164,6 +165,27 @@ code and mission reference, missing and ambiguous results, and a response
 or form belonging to a different mission. For repair-row readback, use
 the captured empty and populated shapes to test ID matching and decimal
 parsing before testing any persistence.
+
+## MCMA Mode Normal row-write evidence (2026-12-28)
+
+A browser capture (HAR) of an authorized employee adding and editing
+repair rows on a real MCMA mission. Only shapes were transcribed; no claim
+value was copied. Used by the supervised canary only
+(`mcma/portal/mode_normal_row_contracts.py`).
+
+| Observation | Evidence |
+|---|---|
+| Ajouter (and the edit pencil) first sent `POST /SinAuto_MCMA/gestion/reparation/listeRubriqueFactureDet/` with `X-Requested-With`, no content type and no body. 200, a JSON list of `{IdRubrique, LibRubrique}` (the 28-entry catalog above). | Manual network capture |
+| The checkmark on a new row sent `POST /SinAuto_MCMA/expertise/gestionExpert/createRapportDefDet`, `application/x-www-form-urlencoded; charset=UTF-8`, `X-Requested-With`, with exactly the fields `IdRapportDefDet` (empty), `LibRubrique` (the dropdown label, UTF-8), `IdRubrique`, `MontantHT`, `Taxe`, `MontantTTC`, `TauxVetuste`, `MontantVetuste`, `edit` (empty), `delete` (empty), `IdMission`. Amounts were plain decimals (`999`, `999.99`); vétusté fields were empty or `0`. | Manual network capture |
+| Its answer: 200, `text/html; charset=UTF-8`, a JSON object `{"isError": false, "msg": "...", "statut": "success", "IdRapportDefDet": "<new row id>"}`. | Manual network capture |
+| The page then reloaded the table: `POST .../listeRapportDefDet` (`IdMission`), and the new `IdRapportDefDet` appeared with four-decimal amounts. | Manual network capture |
+| Editing an existing row sent `POST .../updateRapportDefDet` (fields `IdRapportDefDet`, `IdRubrique`, `LibRubrique`, `MontantHT`, `Taxe`, `MontantTTC`, `TauxVetuste`, `MontantVetuste`, `IdMission`); deleting sent `POST .../deleteRapportDefDet` (same fields without `IdMission`). | Manual network capture |
+
+The canary admits only the dropdown read and `createRapportDefDet`, each
+bound to the verified mission and the one planned row; update and delete
+stay denied. Not yet observed live: what the portal answers for a refused
+create, and whether the golden double checkmark click can send a second
+create (the canary clicks once, see MODE_NORMAL_GOLDEN_CANARY.md).
 
 ---
 
