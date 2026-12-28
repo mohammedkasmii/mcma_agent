@@ -143,12 +143,26 @@ PAGE_JS = r"""
     DATA.forEach(function (r) { for (var f in t) t[f] = t[f] + num(r[f]); });
     return t;
   }
-  // The live summary: the table totals' Taxe and MontantTTC, as numbers.
-  function ChangeTvaRecup() {
+  // The live summary: the table totals' Taxe and MontantTTC, as numbers,
+  // then the charge split.
+  function changeTvaRecup() {
     var t = totaux(), bias = num(document.getElementById('MontantReparation').getAttribute('data-bias'));
     document.getElementById('MontantVetusteTotal').value = t.MontantVetuste;
     document.getElementById('MontantTVA').value = t.Taxe;
     document.getElementById('MontantReparation').value = t.MontantTTC + bias;
+    window.CalculerMontantCharge();
+  }
+  window.ChangeTvaRecup = changeTvaRecup;
+  // The index's isNull, as captured.
+  window.isNull = function (valeur, replace) {
+    if (valeur == null || valeur == 0 || isNaN(valeur)) { return replace; }
+    return valeur;
+  };
+  function val(id) { var el = document.getElementById(id); return el ? el.value : null; }
+  function checked(id) { var el = document.getElementById(id); return !!(el && el.checked); }
+  function setNative(id, value) {
+    // Records what SinAuto's own function wrote, so the test can prove nothing else wrote it.
+    var el = document.getElementById(id); el.value = value; el.setAttribute('data-native', el.value);
   }
   function saveRow(tr) {
     // The captured createRapportDefDet: eleven fields, IdRapportDefDet empty.
@@ -167,7 +181,7 @@ PAGE_JS = r"""
     tr.innerHTML = '<td>...</td><td></td><td></td><td></td><td></td><td></td><td></td>';
     xhr('POST', G + 'createRapportDefDet', body, function (s, t) {
       // As live: onSave reloads the table, onAfterSave runs ChangeTvaRecup().
-      if (s === 200 && JSON.parse(t).statut === 'success') loadTable(ChangeTvaRecup);
+      if (s === 200 && JSON.parse(t).statut === 'success') loadTable(changeTvaRecup);
     });
   }
   function addRow() {
@@ -196,7 +210,51 @@ PAGE_JS = r"""
   window.CalculerMontantDommage = function () {};
   window.CalculerMntArrete = function () {};
   window.CalculerMontantVetuste = function () {};
-  window.CalculerMontantCharge = function () {};
+  // CalculerMontantCharge as captured 2026-12-28 (this mission's template
+  // constants: TauxFranchise/FranchiseMin/FranchiseMax '.0000', the '1' == 1
+  // branch), with jQuery's .val()/.is(':checked') written as plain DOM.
+  window.CalculerMontantCharge = function () {
+    if (document.getElementById('MontantChargeMutuelle').getAttribute('data-mode') === 'stale') return;
+    var MontantReparation = parseFloat(isNull(val('MontantReparation'), 0));
+    var MontantTVA = parseFloat(isNull(val('MontantTVA'), 0));
+    var MontantVetuste = parseFloat(isNull(val('MontantVetusteTotal'), 0));
+    var MontantFranchise = parseFloat(isNull(val('MontantFranchise'), 0));
+    var PartResponsabilite = parseFloat(isNull(val('PartResponsabilite'), 0));
+    var MontantRemise = parseFloat(isNull(val('MontantRemise'), 0));
+    var TauxFranchise = parseFloat(isNull('.0000', 0));
+    var FranchiseMin = parseFloat(isNull('.0000', 0));
+    var FranchiseMax = parseFloat(isNull('.0000', 0));
+    if (FranchiseMax == 0) { FranchiseMax = 1000000000000000; }
+    var MontantChargeSocietaire, MontantArrete, CalcMTFranchise;
+    if (checked('TvaRecupI')) {
+      CalcMTFranchise = ((MontantReparation - MontantVetuste - MontantRemise - MontantTVA) * TauxFranchise) / 100;
+      MontantFranchise = CalcMTFranchise;
+    } else {
+      CalcMTFranchise = ((MontantReparation - MontantVetuste - MontantRemise) * TauxFranchise) / 100;
+      MontantFranchise = CalcMTFranchise;
+    }
+    if (CalcMTFranchise < FranchiseMin) {
+      document.getElementById('MontantFranchise').value = FranchiseMin; MontantFranchise = FranchiseMin;
+    } else if (CalcMTFranchise > FranchiseMax) {
+      document.getElementById('MontantFranchise').value = FranchiseMax; MontantFranchise = FranchiseMax;
+    } else if (CalcMTFranchise != 0) {
+      document.getElementById('MontantFranchise').value = CalcMTFranchise;
+    }
+    if (checked('TvaRecupI')) { MontantArrete = MontantReparation - MontantVetuste - MontantTVA; }
+    else { MontantArrete = MontantReparation - MontantVetuste; }
+    if ('1' == 1) {
+      MontantChargeSocietaire = (MontantArrete * PartResponsabilite / 100) + MontantVetuste;
+    } else {
+      if (PartResponsabilite == 0) { PartResponsabilite = 100; }
+      MontantChargeSocietaire = (MontantFranchise * PartResponsabilite / 100) + (MontantVetuste);
+    }
+    if (checked('TvaRecupI')) { MontantChargeSocietaire = MontantChargeSocietaire + MontantTVA; }
+    var MontantChargeMutuelle = MontantReparation - MontantChargeSocietaire - MontantRemise;
+    if (MontantChargeSocietaire < 0) { MontantChargeSocietaire = 0; }
+    if (MontantChargeMutuelle < 0) { MontantChargeMutuelle = 0; }
+    setNative('MontantChargeSocietaire', MontantChargeSocietaire);
+    setNative('MontantChargeMutuelle', MontantChargeMutuelle);
+  };
   // The live definition: the editing row only (a no-op once it is saved).
   window.CalculerMontantTTC = function () {
     var ttc = document.getElementById('MontantTTC');
@@ -229,6 +287,8 @@ PAGE_JS = r"""
     background(function () { xhr('POST', G + 'getMission/idMission/' + encodeURIComponent(M), null, function (s, t) {
       if (s !== 200) return;
       document.getElementById('mission').innerHTML = t;
+      var mutuelle = document.getElementById('MontantChargeMutuelle');
+      if (mutuelle && mutuelle.getAttribute('data-mode') === 'missing') delete window.ChangeTvaRecup;
       var table = document.getElementById('RapportDetTable');
       document.getElementById('VehRepareI').addEventListener('change', function () {
         if (table) table.parentNode.style.display = this.checked ? '' : 'none';
@@ -286,7 +346,30 @@ MARKUPS = {
 }
 
 
-def _fragment(values: dict, markup: str = "normal", summary_bias: str = "0") -> str:
+# The live form's charge inputs (structure as captured; PartResponsabilite
+# is a disabled select SinAuto sets, with these options).
+CHARGE_DEFAULTS = {"part": "0", "tva_recup": False, "remise": ".0000", "mode": "native"}
+
+
+def _charge_inputs(c: dict) -> str:
+    options = "".join(f'<option value="{p}"{" selected" if p == c["part"] else ""}>{p}%</option>'
+                      for p in ("0", "50", "100"))
+    return (
+        f'<input class="checkb" id="TvaRecupI" type="checkbox" onchange="ChangeTvaRecup();"'
+        f'{" checked" if c["tva_recup"] else ""}><input id="TvaRecup" name="TvaRecup__S" type="hidden">'
+        f'<input type="text" id="MontantFranchise" name="MontantFranchise__M" value=".0000" class="{_MONEY}" '
+        'onchange="ChangeTvaRecup();">'
+        f'<select id="PartResponsabilite" disabled>{options}</select>'
+        f'<input type="text" id="MontantRemise" name="MontantRemise__M" value="{html.escape(c["remise"])}" '
+        f'class="{_MONEY}" onkeyup="CalculerMontantCharge();">'
+        f'<input type="text" id="MontantChargeSocietaire" name="MontantChargeSocietaire__M" value=".0000" '
+        f'class="{_MONEY}" readonly>'
+        f'<input type="text" id="MontantChargeMutuelle" name="MontantChargeMutuelle__M" value=".0000" '
+        f'class="{_MONEY}" data-mode="{html.escape(c["mode"])}" readonly>'
+    )
+
+
+def _fragment(values: dict, markup: str = "normal", summary_bias: str = "0", charges: dict = None) -> str:
     v = {k: html.escape(str(x), quote=True) for k, x in values.items()}
     m = MARKUPS[markup]
     return (
@@ -309,6 +392,7 @@ def _fragment(values: dict, markup: str = "normal", summary_bias: str = "0") -> 
         f'<input type="text" id="MontantTVA" name="MontantTVA__M" class="{_MONEY}" readonly>'
         f'<input type="text" id="MontantVetusteTotal" name="MontantVetuste__M" class="{_MONEY}" '
         'onkeyup="CalculerMontantCharge();" readonly>'
+        + _charge_inputs(dict(CHARGE_DEFAULTS, **(charges or {})))
     )
 
 
@@ -370,6 +454,8 @@ class _Portal(_Server):
         self.open_at_review: list = []
         self.markup = "normal"
         self.summary_bias = "0"
+        self.charges: dict = {}
+        self.charges_at_review: list = []
         self._next = 6100900
 
     def writes(self) -> list:
@@ -413,7 +499,7 @@ class _Portal(_Server):
         if (method, path) == ("POST", FORM):
             if not xrw or body:
                 return 400, {}, "bad form load"
-            return 200, html_ct, _fragment(self.form, self.markup, self.summary_bias)
+            return 200, html_ct, _fragment(self.form, self.markup, self.summary_bias, self.charges)
         if (method, path) == ("POST", ROWS):
             if dict(parse_qsl(body)) != {"IdMission": ID_MISSION}:
                 return 400, {}, "bad rows read"
@@ -490,6 +576,12 @@ def _canary(portal: _Portal) -> tuple:
         # The SinAuto window is still open for the employee at review time.
         pages = [p for c in browsers[0].contexts for p in c.pages]
         open_at_review.append(len(pages) == 1 and not pages[0].is_closed())
+        # What the employee sees in the charge fields, and what SinAuto's own function last wrote there.
+        portal.charges_at_review.append(await pages[0].evaluate("""() => {
+            const f = (id) => { const el = document.getElementById(id);
+                return {value: el.value, native: el.getAttribute('data-native')}; };
+            return {mutuelle: f('MontantChargeMutuelle'), societaire: f('MontantChargeSocietaire')};
+        }"""))
         for context in list(browsers[0].contexts):  # the employee closes the reviewed window
             await context.close()
 
@@ -673,6 +765,55 @@ def test_the_summary_is_read_where_the_live_page_writes_it():
         outcome, evidence, _ = _canary(portal)
     assert outcome == "WRITE_ABORTED", _why(evidence, portal)
     assert evidence["reason"] == "SUMMARY_TTC_MISMATCH", _why(evidence, portal)
+    assert portal.open_at_review == []
+    assert portal.unexpected() == []
+
+
+# The plan saves 2,380.00 HT + 476.00 TVA = 2,856.00 TTC, no vetuste. With
+# SinAuto's captured rule (Arrete = TTC - vetuste [- TVA if recuperable];
+# societaire = Arrete x part / 100 + vetuste [+ TVA]; mutuelle = TTC -
+# societaire - remise, floored at 0), computed by hand:
+CHARGE_CASES = [
+    # part, TVA recuperable, remise -> societaire, mutuelle
+    ({"part": "0"}, "0", "2856"),
+    ({"part": "100"}, "2856", "0"),                          # Charge mutuelle = 0 is the correct result
+    ({"part": "50", "tva_recup": True}, "1666", "1190"),     # 2380 x 50% + 476 ; 2856 - 1666
+    ({"part": "50", "remise": "100"}, "1428", "1328"),       # 2856 x 50% ; 2856 - 1428 - 100
+]
+
+
+@pytest.mark.parametrize("inputs,societaire,mutuelle", CHARGE_CASES,
+                         ids=["part-0", "part-100-mutuelle-0", "part-50-tva-recuperable", "part-50-remise"])
+def test_sinauto_calculates_both_charges_after_the_fill_and_the_run_stops_at_review(inputs, societaire, mutuelle):
+    """After the last saved row has reloaded and the header field is set,
+    the runner calls SinAuto's own ChangeTvaRecup(); both charge fields
+    then hold SinAuto's result for the form's inputs, written only by
+    SinAuto, and the run stops at READY_FOR_HUMAN_REVIEW with the window
+    open and nothing final sent."""
+    with _Portal() as portal:
+        portal.charges = inputs
+        outcome, evidence, _ = _canary(portal)
+    assert outcome == "READY_FOR_HUMAN_REVIEW", _why(evidence, portal)
+    assert portal.open_at_review == [True]
+    assert len(portal.writes()) == 3
+    [seen] = portal.charges_at_review
+    assert Decimal(seen["societaire"]["value"]) == Decimal(societaire)
+    assert Decimal(seen["mutuelle"]["value"]) == Decimal(mutuelle)
+    for field in seen.values():  # nothing but SinAuto's own function wrote them
+        assert field["native"] is not None and field["value"] == field["native"]
+    assert portal.unexpected() == []
+    # the charge fields and their values never reach the evidence
+    assert "MontantCharge" not in json.dumps(evidence)
+
+
+@pytest.mark.parametrize("mode,reason", [("missing", "CHARGE_RECALC_MISSING"),
+                                         ("stale", "CHARGE_SPLIT_INCONSISTENT")])
+def test_a_charge_split_sinauto_did_not_recalculate_never_reaches_review(mode, reason):
+    with _Portal() as portal:
+        portal.charges = {"mode": mode}
+        outcome, evidence, _ = _canary(portal)
+    assert outcome == "WRITE_ABORTED", _why(evidence, portal)
+    assert evidence["reason"] == reason, _why(evidence, portal)
     assert portal.open_at_review == []
     assert portal.unexpected() == []
 

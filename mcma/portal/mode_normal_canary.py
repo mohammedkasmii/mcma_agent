@@ -147,6 +147,24 @@ READ_TOTALS_JS = """() => {
         return el ? (el.value !== undefined ? el.value : el.textContent) : null; };
     return {total_tva: read('#MontantTVA'), total_ttc: read('#MontantReparation')};
 }"""
+# SinAuto's own charge recalculation (captured 2026-12-28). ChangeTvaRecup()
+# -- what the page itself runs after every save and when TVA recuperable or
+# the franchise changes -- refreshes the summary from the table totals and
+# calls CalculerMontantCharge(), which writes #MontantChargeSocietaire and
+# #MontantChargeMutuelle from the mission's responsibility share, TVA
+# recuperable, vetuste and remise. The agent only calls it and reads both
+# results back; it never writes either field.
+NATIVE_RECALCULATION_FUNCTIONS = ("ChangeTvaRecup", "CalculerMontantCharge")
+NATIVE_RECALCULATION_JS = "() => { try { ChangeTvaRecup(); return true; } catch (e) { return false; } }"
+READ_CHARGES_JS = """() => {
+    const read = (sel) => { const all = document.querySelectorAll(sel);
+        return all.length === 1 && typeof all[0].value === 'string' ? all[0].value : null; };
+    return {mutuelle: read('#MontantChargeMutuelle'), societaire: read('#MontantChargeSocietaire'),
+            remise: read('#MontantRemise'), reparation: read('#MontantReparation')};
+}"""
+# JS-number float noise in the page's own arithmetic, never a business tolerance.
+CHARGE_TOLERANCE = Decimal("0.01")
+_JS_AMOUNT = re.compile(r"[0-9]+(\.[0-9]*)?|\.[0-9]+")
 READ_FIELD_JS = "(sel) => { const el = document.querySelector(sel); return el ? el.value : null; }"
 FIELD_TAG_JS = "(sel) => { const el = document.querySelector(sel); return el ? el.tagName.toLowerCase() : null; }"
 
@@ -294,6 +312,39 @@ def canary_precondition_refusal(
     if getattr(permit, "account_id", None) != writer_account.account_id:
         return "ACCOUNT_PERMIT_MISMATCH"
     return None
+
+
+def parse_charge_amount(raw: object) -> Optional[Decimal]:
+    """A charge field as SinAuto leaves it: the server-rendered ".0000" form,
+    the JS number its calculation writes ("1428", "1999.1999999999998"), or
+    a rendered amount. Negative or anything else is None."""
+    if isinstance(raw, str) and _JS_AMOUNT.fullmatch(raw.strip()):
+        try:
+            return Decimal(raw.strip())
+        except InvalidOperation:
+            return None
+    return parse_portal_amount(raw)
+
+
+def charge_split_refusal(charges: object, expected_ttc: Decimal) -> Optional[str]:
+    """Pure. Whether SinAuto's own charge split was computed on the verified
+    final total. It does not re-derive the split (that is SinAuto's rule):
+    it requires CalculerMontantCharge's identity -- mutuelle = reparation -
+    societaire - remise, or mutuelle floored at 0 when societaire + remise
+    already cover the repair."""
+    if not isinstance(charges, dict):
+        return "CHARGE_SPLIT_UNREADABLE"
+    values = {k: parse_charge_amount(charges.get(k)) for k in ("mutuelle", "societaire", "remise", "reparation")}
+    if any(v is None for v in values.values()):
+        return "CHARGE_SPLIT_UNREADABLE"
+    mutuelle, societaire, remise, reparation = (values[k] for k in ("mutuelle", "societaire", "remise", "reparation"))
+    if reparation != expected_ttc:
+        return "CHARGE_SPLIT_BASE_MISMATCH"
+    if abs(societaire + mutuelle + remise - reparation) <= CHARGE_TOLERANCE:
+        return None
+    if mutuelle == 0 and societaire + remise >= reparation - CHARGE_TOLERANCE:
+        return None
+    return "CHARGE_SPLIT_INCONSISTENT"
 
 
 def _amount_equal(raw: object, expected: Decimal) -> bool:
@@ -557,12 +608,14 @@ class _Run:
         except Exception:
             raise CanaryAbort("NATIVE_CALCULATION_FAILED") from None
         self.guard()
+        await self.recalculate_charges()
         await self.page.wait_for_timeout(self.readback_interval_ms)
 
         expected_ht = sum((i.ht.amount for i in self.plan.row_intents), Decimal("0"))
         expected_tva = sum((i.tva.amount for i in self.plan.row_intents), Decimal("0"))
         expected_ttc = expected_ht + expected_tva
         first = await self.evaluate(READ_TOTALS_JS, reason="SUMMARY_UNREADABLE")
+        first_charges = await self.evaluate(READ_CHARGES_JS, reason="CHARGE_SPLIT_UNREADABLE")
         self.guard()
         final_rows = await self.saved_rows()
         self._require_only_created(final_rows, "FINAL_ROW_ID_MISMATCH")
@@ -570,6 +623,7 @@ class _Run:
         if refusal is not None:
             raise CanaryAbort(refusal)
         second = await self.evaluate(READ_TOTALS_JS, reason="SUMMARY_UNREADABLE")
+        second_charges = await self.evaluate(READ_CHARGES_JS, reason="CHARGE_SPLIT_UNREADABLE")
         for summary in (first, second):
             if not isinstance(summary, dict):
                 raise CanaryAbort("SUMMARY_UNREADABLE")
@@ -577,8 +631,28 @@ class _Run:
                 raise CanaryAbort("SUMMARY_TVA_MISMATCH")
             if not _amount_equal(summary.get("total_ttc"), expected_ttc):
                 raise CanaryAbort("SUMMARY_TTC_MISMATCH")
+        # Montant a charge mutuelle / societaire, as SinAuto calculated them
+        # on the verified final total (values are never put in evidence).
+        for charges in (first_charges, second_charges):
+            refusal = charge_split_refusal(charges, expected_ttc)
+            if refusal is not None:
+                raise CanaryAbort(refusal)
+        if first_charges != second_charges:
+            raise CanaryAbort("CHARGE_SPLIT_UNSTABLE")
         self.guard()
         await self.lease()
+
+    async def recalculate_charges(self) -> None:
+        """After the last saved row has reloaded and the header fields are
+        set: SinAuto's own recalculation, never a value of ours."""
+        missing = await self.evaluate(PROBE_CALCULATIONS_JS, list(NATIVE_RECALCULATION_FUNCTIONS),
+                                      reason="CHARGE_RECALC_MISSING")
+        if not isinstance(missing, list) or missing:
+            raise CanaryAbort("CHARGE_RECALC_MISSING")
+        ok = await self.evaluate(NATIVE_RECALCULATION_JS, reason="CHARGE_RECALC_FAILED")
+        if ok is not True:
+            raise CanaryAbort("CHARGE_RECALC_FAILED")
+        self.guard()
 
 
 async def run_mode_normal_golden_canary(

@@ -138,7 +138,7 @@ def _run(harness, *, plan=None, writer_plan=None, permit=None, account="acct-mcm
 
 
 def _row_mutations(page):
-    return [c for c in page.calls if c != "calc"]
+    return [c for c in page.calls if c not in ("calc", "recalculate")]
 
 
 def _saved(portal):
@@ -205,7 +205,7 @@ def test_golden_row_sequence_is_used_exactly_and_zero_tax_is_not_typed():
             expected.append(("fill", TAXE_SELECTOR, tva))
         expected.append("checkmark")
     assert _row_mutations(harness.page) == expected
-    assert harness.page.calls[-1] == "calc"
+    assert harness.page.calls[-2:] == ["calc", "recalculate"]
 
 
 def test_the_fill_starts_only_from_an_empty_repair_table():
@@ -548,6 +548,78 @@ def test_missing_native_calculation_function_aborts_without_triggering():
     assert "calc" not in harness.page.calls
 
 
+def test_sinauto_recalculates_the_charges_after_the_last_reload_and_the_header_fields():
+    plan = _plan()
+    field = FormFieldIntent(FormFieldSelector.KILOMETRAGE, "85000",
+                            (RepairWorkflow.MODE_NORMAL, RepairWorkflow.GARAGE_CONVENTIONNE))
+    harness = replay.Harness()
+    outcome, ready, _ = _run(harness, plan=plan, writer_plan=_writer_plan(plan, form_fields=(field,)))
+    assert outcome == "READY_FOR_HUMAN_REVIEW" and ready == [True]
+    calls = harness.page.calls
+    assert calls.count("recalculate") == 1
+    last_checkmark = max(i for i, c in enumerate(calls) if c == "checkmark")
+    last_fill = max(i for i, c in enumerate(calls) if isinstance(c, tuple) and c[0] == "fill")
+    assert calls.index("recalculate") > max(last_checkmark, last_fill, calls.index("calc"))
+
+
+def test_the_missing_native_recalculation_stops_before_review():
+    harness = replay.Harness(lambda page: setattr(page, "missing_calc", ["ChangeTvaRecup"]))
+    ev = _aborted(harness)
+    assert ev["reason"] == "CHARGE_RECALC_MISSING"
+    assert "recalculate" not in harness.page.calls
+
+
+def test_a_failing_native_recalculation_stops_before_review():
+    harness = replay.Harness(lambda page: setattr(page, "recalc_ok", False))
+    assert _aborted(harness)["reason"] == "CHARGE_RECALC_FAILED"
+
+
+def _charges(mutuelle, societaire, remise=".0000", reparation=None):
+    return lambda ttc: {"mutuelle": mutuelle(ttc) if callable(mutuelle) else mutuelle,
+                        "societaire": societaire(ttc) if callable(societaire) else societaire,
+                        "remise": remise, "reparation": f"{ttc:f}" if reparation is None else reparation}
+
+
+@pytest.mark.parametrize("charges", [
+    _charges(lambda ttc: f"{ttc:f}", "0"),                                  # 0 % responsibility
+    _charges("0", lambda ttc: f"{ttc:f}"),                                   # 100 %: Charge mutuelle = 0
+    _charges(lambda ttc: f"{ttc / 2:f}", lambda ttc: f"{ttc / 2:f}"),        # 50 %
+    _charges("0", lambda ttc: f"{ttc:f}", remise="100"),                     # mutuelle floored at 0
+    _charges(lambda ttc: f"{ttc - 100:f}", "100", remise=".0000"),
+    _charges(lambda ttc: f"{ttc / 2 + Decimal('0.0000000000002'):f}",       # a JS float's last digit
+             lambda ttc: f"{ttc / 2 - Decimal('0.0000000000002'):f}"),
+], ids=["part-0", "part-100-mutuelle-0", "part-50", "mutuelle-floored", "split", "float-noise"])
+def test_sinauto_charge_results_that_reconcile_reach_review(charges):
+    harness = replay.Harness(lambda page: setattr(page, "charges_override", charges))
+    outcome, ready, evidence = _run(harness)
+    assert outcome == "READY_FOR_HUMAN_REVIEW", evidence[-1]["reason"]
+    assert ready == [True]
+
+
+@pytest.mark.parametrize("charges,reason", [
+    (_charges(None, "0"), "CHARGE_SPLIT_UNREADABLE"),
+    (_charges("-5", "0"), "CHARGE_SPLIT_UNREADABLE"),
+    (_charges("abc", "0"), "CHARGE_SPLIT_UNREADABLE"),
+    (_charges(lambda ttc: f"{ttc:f}", "0", remise=None), "CHARGE_SPLIT_UNREADABLE"),
+    # still the form's own values: SinAuto did not recalculate on the final totals
+    (_charges(".0000", ".0000", reparation=".0000"), "CHARGE_SPLIT_BASE_MISMATCH"),
+    (_charges(".0000", ".0000"), "CHARGE_SPLIT_INCONSISTENT"),
+    (_charges("100", "100"), "CHARGE_SPLIT_INCONSISTENT"),
+    (_charges(lambda ttc: f"{ttc:f}", "1"), "CHARGE_SPLIT_INCONSISTENT"),
+    (_charges("0", "1"), "CHARGE_SPLIT_INCONSISTENT"),
+], ids=["no-mutuelle", "negative", "not-a-number", "no-remise", "not-recalculated-base", "not-recalculated",
+        "does-not-add-up", "one-too-many", "mutuelle-0-without-cover"])
+def test_charge_results_that_do_not_reconcile_stop_before_review(charges, reason):
+    harness = replay.Harness(lambda page: setattr(page, "charges_override", charges))
+    assert _aborted(harness)["reason"] == reason
+
+
+def test_charge_results_that_change_between_reads_stop_before_review():
+    harness = replay.Harness(lambda page: setattr(page, "charges_override", [
+        _charges(lambda ttc: f"{ttc:f}", "0"), _charges("0", lambda ttc: f"{ttc:f}")]))
+    assert _aborted(harness)["reason"] == "CHARGE_SPLIT_UNSTABLE"
+
+
 @pytest.mark.parametrize("totals,reason", [
     ({"total_tva": "400,00", "total_ttc": "8 000,00"}, "SUMMARY_TVA_MISMATCH"),
     ({"total_tva": "360,00", "total_ttc": "8 040,00"}, "SUMMARY_TTC_MISMATCH"),
@@ -756,12 +828,26 @@ def test_canary_code_has_no_final_action_charge_write_or_own_request():
 
     request_senders = ("fetch(", "new XMLHttpRequest", "XMLHttpRequest(", ".open(", "$.ajax", "jQuery.ajax",
                        "$.post", "$.get", ".submit(", "sendBeacon", "continue_(")
-    final_or_charge = ("MontantChargeMutuelle", "MontantChargeSocietaire", "ignore_https_errors", "Valider",
-                       "Enregistrer", "Cloture", "Clôture", "ajouterDocument")
+    charge_fields = ("MontantChargeMutuelle", "MontantChargeSocietaire")
+    final_actions = ("ignore_https_errors", "Valider", "Enregistrer", "Cloture", "Clôture", "ajouterDocument")
     for module in (canary_module, network_module):
         for text in _executable_strings(module):
-            for forbidden in request_senders + final_or_charge:
+            for forbidden in request_senders + final_actions:
                 assert forbidden not in text, (module.__name__, forbidden)
+            # The charge split is SinAuto's: only the one read-back script names it.
+            if text != canary_module.READ_CHARGES_JS:
+                for forbidden in charge_fields:
+                    assert forbidden not in text, (module.__name__, forbidden)
+    # ... and that script only reads: its only "=" are its two local
+    # declarations; no setter, attribute, event or typing.
+    script = canary_module.READ_CHARGES_JS
+    bare = script.replace("===", "").replace("=>", "").replace("const read =", "").replace("const all =", "")
+    assert "=" not in bare
+    for write in (".val(", "setAttribute", "dispatchEvent", "trigger(", "innerHTML", "fill(", ".type("):
+        assert write not in script, write
+    # The recalculation is SinAuto's own function, called bare.
+    assert canary_module.NATIVE_RECALCULATION_JS == (
+        "() => { try { ChangeTvaRecup(); return true; } catch (e) { return false; } }")
     # The narrowing is deliberate, not a blind spot: the header check is
     # there, and a real sender would still be caught.
     assert "XMLHttpRequest" in _executable_strings(network_module)

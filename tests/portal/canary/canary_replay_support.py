@@ -30,7 +30,9 @@ from mcma.portal.mission import LIVE_WORKFLOW_JS
 from mcma.portal.mode_normal_canary import (
     EDITING_ROW_COUNT_JS,
     FIELD_TAG_JS,
+    NATIVE_RECALCULATION_JS,
     PROBE_CALCULATIONS_JS,
+    READ_CHARGES_JS,
     READ_EDITING_ROW_JS,
     READ_FIELD_JS,
     READ_TOTALS_JS,
@@ -248,6 +250,10 @@ class FakePage:
         self.index_background = False
         self.missing_calc: list = []
         self.totals_override: Optional[dict] = None
+        # SinAuto's own charge recalculation (ChangeTvaRecup -> CalculerMontantCharge)
+        self.recalc_ok = True
+        self.recalculated = False
+        self.charges_override = None        # callable(ttc: Decimal) -> dict, or a list of them (one per read)
         self.ajouter_request = False
         self.calc_request = False
         self.save_requests = 1              # creates sent per checkmark click
@@ -348,13 +354,28 @@ class FakePage:
             e = self.editing or {}
             return {"rubrique": e.get("rubrique"), "ht": e.get("ht"), "taxe": e.get("taxe")}
         if script is PROBE_CALCULATIONS_JS:
-            return list(self.missing_calc)
+            return [name for name in arg if name in self.missing_calc]
         if script is READ_TOTALS_JS:
             if self.totals_override is not None:
                 return dict(self.totals_override)
             ht = sum((Decimal(r["MontantHT"]) for r in self.portal.saved), Decimal("0"))
             tva = sum((Decimal(r["Taxe"]) for r in self.portal.saved), Decimal("0"))
             return {"total_tva": f"{tva:.2f}", "total_ttc": f"{ht + tva:.2f}"}
+        if script is NATIVE_RECALCULATION_JS:
+            self.calls.append("recalculate")
+            self.recalculated = True
+            return self.recalc_ok
+        if script is READ_CHARGES_JS:
+            ttc = sum((Decimal(r["MontantHT"]) + Decimal(r["Taxe"]) for r in self.portal.saved), Decimal("0"))
+            override = self.charges_override
+            if isinstance(override, list):
+                override = override.pop(0) if len(override) > 1 else override[0]
+            if override is not None:
+                return override(ttc)
+            if not self.recalculated:  # the form's server-rendered values
+                return {"mutuelle": ".0000", "societaire": ".0000", "remise": ".0000", "reparation": ".0000"}
+            # 0 % responsibility: SinAuto puts the whole repair on the mutuelle
+            return {"mutuelle": f"{ttc:f}", "societaire": "0", "remise": ".0000", "reparation": f"{ttc:f}"}
         if script is FIELD_TAG_JS:
             return "input"
         if script is READ_FIELD_JS:

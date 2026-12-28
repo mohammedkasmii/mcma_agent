@@ -73,6 +73,21 @@ A **separate production adapter**, not a relaxation of the generic writer.
   table totals after every save: Taxe to `#MontantTVA`, MontantTTC to
   `#MontantReparation`. `#MontantTTC` is only the editing row's disabled
   input, so it is never read as the summary.
+- Montant à charge mutuelle / sociétaire: after the last saved row has
+  reloaded and the header fields are set, the runner calls SinAuto's own
+  `ChangeTvaRecup()` (which refreshes the summary and calls
+  `CalculerMontantCharge()`), then reads `#MontantChargeMutuelle` and
+  `#MontantChargeSocietaire` twice. SinAuto alone computes and writes them,
+  from the mission's responsibility share (a disabled select), TVA
+  récupérable, vétusté and remise. The runner never writes either field and
+  never re-derives the split. It requires that both reads agree
+  (`CHARGE_SPLIT_UNSTABLE`), that the base is the verified TTC
+  (`CHARGE_SPLIT_BASE_MISMATCH`), and SinAuto's own identity: mutuelle =
+  TTC − sociétaire − remise, or mutuelle = 0 when sociétaire + remise cover
+  the repair (`CHARGE_SPLIT_INCONSISTENT`; at 100 % responsibility,
+  Charge mutuelle = 0 is correct). A missing or failing recalculation
+  stops the run (`CHARGE_RECALC_MISSING`, `CHARGE_RECALC_FAILED`). The
+  values never enter the evidence.
 - `mcma/portal/canary_network.py` is the canary-only network policy:
   - The production entry point takes no host; it is pinned to
     `https://sinauto.mamda-mcma.ma`. (The isolated browser test alone reaches
