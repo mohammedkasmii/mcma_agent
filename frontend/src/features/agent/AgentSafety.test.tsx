@@ -275,7 +275,7 @@ describe("execution planning that stops before writing", () => {
     renderAppAt(runPath(A, EXECUTION_JOB_WIRE.job_id));
 
     expect(
-      await screen.findByText("L'agent s'est arrêté. Vérifiez le dossier dans SinAuto."),
+      await screen.findByText("Remplissage terminé. Vérifiez les saisies dans cette fenêtre de consultation. Pour modifier ou enregistrer le dossier, ouvrez la même mission dans votre navigateur SinAuto habituel."),
     ).toBeInTheDocument();
     expect(screen.queryByText(/L'agent remplira la mission ouverte/)).toBeNull();
   });

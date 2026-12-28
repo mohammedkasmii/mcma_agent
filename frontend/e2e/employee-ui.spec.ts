@@ -55,11 +55,11 @@ test("a writable account reaches the agent", async ({ page }) => {
 test("a deep link survives a full browser reload", async ({ page }) => {
   const deepLink = `/accounts/${MCMA_A}/agent/runs/${READY_JOB}`;
   await page.goto(deepLink);
-  await expect(page.getByText("L'agent s'est arrêté. Vérifiez le dossier dans SinAuto.")).toBeVisible();
+  await expect(page.getByText("Remplissage terminé. Vérifiez les saisies dans cette fenêtre de consultation. Pour modifier ou enregistrer le dossier, ouvrez la même mission dans votre navigateur SinAuto habituel.")).toBeVisible();
 
   await page.reload();
   expect(page.url()).toContain(deepLink);
-  await expect(page.getByText("L'agent s'est arrêté. Vérifiez le dossier dans SinAuto.")).toBeVisible();
+  await expect(page.getByText("Remplissage terminé. Vérifiez les saisies dans cette fenêtre de consultation. Pour modifier ou enregistrer le dossier, ouvrez la même mission dans votre navigateur SinAuto habituel.")).toBeVisible();
 });
 
 test("the active-run banner keeps each run on its own account", async ({ page }) => {
@@ -79,7 +79,7 @@ test("READY_FOR_HUMAN_REVIEW offers no confirmation and no portal control", asyn
 
   await expect(
     page.getByText(
-      "Aucune validation finale ni clôture n'a été effectuée automatiquement. Vérifiez les saisies dans SinAuto avant de poursuivre manuellement.",
+      "Aucune validation finale ni clôture n'a été effectuée automatiquement. Dans cette fenêtre, les modifications et les actions finales sont bloquées.",
     ),
   ).toBeVisible();
   await expect(page.getByRole("button", { name: "Confirmer la vérification" })).toHaveCount(0);
@@ -97,7 +97,7 @@ test("AWAITING_HUMAN_CONFIRMATION offers the two application actions", async ({ 
   await expect(page.getByRole("button", { name: "Confirmer la vérification" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Signaler un problème" })).toBeVisible();
   // Not the READY instructions: that window is already closed.
-  await expect(page.getByText("Fermez la fenêtre SinAuto lorsque vous avez terminé.")).toHaveCount(0);
+  await expect(page.getByText("Fermez la fenêtre de consultation lorsque vous avez terminé.")).toHaveCount(0);
 });
 
 test("the security headers are served with every index response", async ({ request }) => {

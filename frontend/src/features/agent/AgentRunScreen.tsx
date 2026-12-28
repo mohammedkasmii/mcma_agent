@@ -495,27 +495,32 @@ function ReadyForReviewView({
         <div className={styles.handoff}>
           <p className={styles.handoffTag}>Action requise · Vérification à faire</p>
           <p className={styles.handoffLead}>
-            L'agent s'est arrêté. Vérifiez le dossier dans SinAuto.
+            Remplissage terminé. Vérifiez les saisies dans cette fenêtre de consultation. Pour
+            modifier ou enregistrer le dossier, ouvrez la même mission dans votre navigateur
+            SinAuto habituel.
           </p>
           <p className={styles.handoffBody}>
-            Aucune validation finale ni clôture n'a été effectuée automatiquement. Vérifiez les
-            saisies dans SinAuto avant de poursuivre manuellement.
+            Aucune validation finale ni clôture n'a été effectuée automatiquement. Dans cette
+            fenêtre, les modifications et les actions finales sont bloquées.
           </p>
           {startedAt === null ? null : <p className="t-meta">Démarré à {startedAt}</p>}
         </div>
 
         <Section label="Ce qu'il vous reste à faire">
           <ol className={styles.steps}>
-            <li className={styles.step}>Relisez les saisies de l'agent dans la fenêtre SinAuto.</li>
             <li className={styles.step}>
-              Effectuez vous-même les actions finales dans SinAuto si elles sont justifiées.
+              Relisez les saisies de l'agent dans la fenêtre de consultation.
             </li>
             <li className={styles.step}>
-              Fermez la fenêtre SinAuto lorsque vous avez terminé.
+              Pour toute modification ou l'enregistrement, ouvrez la même mission dans votre
+              navigateur SinAuto habituel.
+            </li>
+            <li className={styles.step}>
+              Fermez la fenêtre de consultation lorsque vous avez terminé.
             </li>
           </ol>
           <p className={styles.help}>
-            La confirmation vous sera demandée une fois la fenêtre SinAuto fermée.
+            La confirmation vous sera demandée une fois la fenêtre de consultation fermée.
           </p>
         </Section>
 
@@ -573,8 +578,8 @@ function AwaitingConfirmationView({
         <div className={styles.handoff}>
           <p className={styles.handoffTag}>Action requise · Confirmation requise</p>
           <p className={styles.handoffLead}>
-            La fenêtre SinAuto est fermée. Confirmez maintenant que votre vérification humaine est
-            terminée, ou signalez un problème.
+            La fenêtre de consultation est fermée. Confirmez maintenant que votre vérification
+            humaine est terminée, ou signalez un problème.
           </p>
           {startedAt === null ? null : <p className="t-meta">Démarré à {startedAt}</p>}
         </div>
