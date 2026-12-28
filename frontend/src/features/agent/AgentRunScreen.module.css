@@ -69,6 +69,23 @@
   max-width: var(--measure);
 }
 
+/* Two values side by side: what SinAuto holds, what the dossier asks for. */
+.comparison {
+  display: grid;
+  grid-template-columns: max-content max-content;
+  column-gap: var(--space-4);
+  row-gap: var(--space-1);
+  margin-top: var(--space-3);
+  font-size: var(--text-sm);
+  color: var(--ink-blocked);
+}
+
+.comparison dd {
+  margin: 0;
+  font-family: var(--font-data);
+  font-weight: var(--weight-semibold);
+}
+
 .reviewList {
   border-top: var(--border-width) solid var(--line-hairline);
 }

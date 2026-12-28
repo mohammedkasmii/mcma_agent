@@ -73,6 +73,20 @@ A **separate production adapter**, not a relaxation of the generic writer.
   table totals after every save: Taxe to `#MontantTVA`, MontantTTC to
   `#MontantReparation`. `#MontantTTC` is only the editing row's disabled
   input, so it is never read as the summary.
+- PartResponsabilite: on the live form it is a select of 0 % / 50 % / 100 %
+  that SinAuto renders disabled. It is read after the identity and
+  workflow checks, before the first click of the fill (even `#VehRepareI`):
+  - locked and equal to the dossier plan's value, or not in the plan: kept
+    as it is (never selected or typed), re-checked unchanged before the
+    charge recalculation (`PART_RESPONSABILITE_CHANGED`);
+  - locked at another value: the run stops before any save with
+    `PART_RESPONSABILITE_LOCKED_<SinAuto>_PLAN_<dossier>` (six closed
+    results). Central records it as `IDENTITY_FAILED` with that
+    `reason_code` (the dispatch row keeps `IDENTITY_FAILED`), and the run
+    screen shows the employee both values;
+  - editable: filled from the plan with the other header fields;
+  - missing, duplicated, not a select or not one of the three options:
+    `IDENTITY_FAILED` / `PART_RESPONSABILITE_UNREADABLE`, before any save.
 - Montant à charge mutuelle / sociétaire: after the last saved row has
   reloaded and the header fields are set, the runner calls SinAuto's own
   `ChangeTvaRecup()` (which refreshes the summary and calls

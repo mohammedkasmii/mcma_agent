@@ -198,12 +198,25 @@ _FINISH_RESULT_TO_JOB_STATUS = {
 # jobs.mode, never by anything the request itself chooses. Mirrors
 # mcma.app.workstation_runner.protocol.EXECUTE_FINISH_RESULTS exactly (see
 # tests/app/workstation_runner/test_protocol_drift.py).
+# The Mode Normal canary's pre-save stop when SinAuto has LOCKED the
+# mission's PartResponsabilite (a disabled select) at a value the dossier
+# plan contradicts: <portal %>_PLAN_<plan %>, both in {0, 50, 100}. Like
+# IDENTITY_FAILED, it is reported before any click or save, so it lands on
+# IDENTITY_FAILED with itself as the reason_code, which the run screen
+# shows the employee as both values.
+PART_RESPONSABILITE_LOCKED_RESULTS = frozenset(
+    {
+        "PART_RESPONSABILITE_LOCKED_0_PLAN_50", "PART_RESPONSABILITE_LOCKED_0_PLAN_100",
+        "PART_RESPONSABILITE_LOCKED_50_PLAN_0", "PART_RESPONSABILITE_LOCKED_50_PLAN_100",
+        "PART_RESPONSABILITE_LOCKED_100_PLAN_0", "PART_RESPONSABILITE_LOCKED_100_PLAN_50",
+    }
+)
 EXECUTE_FINISH_RESULTS = frozenset(
     {
         "READY_FOR_HUMAN_REVIEW", "IDENTITY_FAILED", "WRITE_ABORTED", "RUNNER_CANCELLED",
         "SESSION_NOT_READY", "INPUT_OR_PLAN_MISMATCH", "INTERNAL_EXECUTION_ERROR", "LEASE_LOST",
     }
-)
+) | PART_RESPONSABILITE_LOCKED_RESULTS
 
 # result -> (final automation_jobs status, job reason_code). Two families:
 #   * IDENTITY_FAILED/SESSION_NOT_READY/INPUT_OR_PLAN_MISMATCH are all
@@ -235,6 +248,7 @@ _EXECUTE_FINISH_RESULT_TO_JOB_STATUS = {
     "RUNNER_CANCELLED": ("WRITE_ABORTED", "RUNNER_CANCELLED"),
     "INTERNAL_EXECUTION_ERROR": ("WRITE_ABORTED", "INTERNAL_EXECUTION_ERROR"),
     "LEASE_LOST": ("WRITE_ABORTED", "LEASE_LOST"),
+    **{result: ("IDENTITY_FAILED", result) for result in PART_RESPONSABILITE_LOCKED_RESULTS},
 }
 
 _CLAIM_NOT_FOUND = ("CLAIM_NOT_FOUND", "Jeton de réclamation invalide, expiré ou déjà utilisé.", 404)
@@ -1052,6 +1066,13 @@ def start_job(
     }
 
 
+def _dispatch_outcome_code(result: str) -> str:
+    """The dispatch row's outcome_code (a closed CHECK list in the schema).
+    A locked-PartResponsabilite stop is recorded there as the
+    IDENTITY_FAILED it is; its two values live in automation_jobs.reason_code."""
+    return "IDENTITY_FAILED" if result in PART_RESPONSABILITE_LOCKED_RESULTS else result
+
+
 def _idempotent_finish_response(
     conn, principal: RunnerPrincipal, *, job_id: str, claim_token: object, generation: object,
     result: str, now: datetime,
@@ -1081,11 +1102,18 @@ def _idempotent_finish_response(
         or row["runner_id"] != principal.runner_id
         or row["generation"] != generation
         or row["status"] not in ("SUCCEEDED", "FAILED")
-        or row["outcome_code"] != result
+        or row["outcome_code"] != _dispatch_outcome_code(result)
     ):
         return None
-    job_row = conn.execute("SELECT mode FROM automation_jobs WHERE job_id = ?", (row["job_id"],)).fetchone()
+    job_row = conn.execute(
+        "SELECT mode, reason_code FROM automation_jobs WHERE job_id = ?", (row["job_id"],)
+    ).fetchone()
     mode = job_row["mode"] if job_row is not None else None
+    # Both values are part of the result: a retry naming other ones is not the same finish.
+    if result in PART_RESPONSABILITE_LOCKED_RESULTS and (job_row is None or job_row["reason_code"] != result):
+        return None
+    if result == "IDENTITY_FAILED" and job_row is not None and job_row["reason_code"] in PART_RESPONSABILITE_LOCKED_RESULTS:
+        return None
     if mode == "EXECUTE" and result in EXECUTE_FINISH_RESULTS:
         new_status, _reason_code = _EXECUTE_FINISH_RESULT_TO_JOB_STATUS[result]
     elif result in FINISH_RESULTS:
@@ -1234,7 +1262,7 @@ def finish_job(
         conn.execute(
             "UPDATE workstation_job_dispatch SET status = ?, outcome_code = ?, finished_at = ? "
             "WHERE assignment_id = ? AND status = 'RUNNING'",
-            (terminal, result, _iso(now), row["assignment_id"]),
+            (terminal, _dispatch_outcome_code(result), _iso(now), row["assignment_id"]),
         )
     return {"status": terminal, "job_status": new_status, "server_time": _iso(now)}
 

@@ -456,6 +456,7 @@ class _Portal(_Server):
         self.summary_bias = "0"
         self.charges: dict = {}
         self.charges_at_review: list = []
+        self.part_at_close: list = []
         self._next = 6100900
 
     def writes(self) -> list:
@@ -557,7 +558,36 @@ def _expected() -> ExpectedIdentity:
     )
 
 
-def _canary(portal: _Portal) -> tuple:
+# What the page's PartResponsabilite select holds when the canary closes its window.
+_READ_PART_JS = """() => { const el = document.getElementById('PartResponsabilite');
+    return el ? {value: el.value, disabled: el.disabled} : null; }"""
+
+
+def _watch_close(browser, part_at_close: list) -> None:
+    """Reads the select just before the canary closes its context (the run
+    has no other moment the test can see once it ends)."""
+    real_new_context = browser.new_context
+
+    async def new_context(*args, **kwargs):
+        context = await real_new_context(*args, **kwargs)
+        real_close = context.close
+
+        async def close(*cargs, **ckwargs):
+            for page in context.pages:
+                if not page.is_closed():
+                    try:
+                        part_at_close.append(await page.evaluate(_READ_PART_JS))
+                    except Exception:
+                        pass
+            return await real_close(*cargs, **ckwargs)
+
+        context.close = close
+        return context
+
+    browser.new_context = new_context
+
+
+def _canary(portal: _Portal, extra_fields: tuple = ()) -> tuple:
     """Runs the canary; returns (outcome, evidence, requested headless flags)."""
     requested: list = []
     browsers: list = []
@@ -570,6 +600,7 @@ def _canary(portal: _Portal) -> tuple:
         # runner provides a virtual one); otherwise the same Chromium headless.
         async with launch_browser(headless=headless if os.environ.get("DISPLAY") else True) as browser:
             browsers.append(browser)
+            _watch_close(browser, portal.part_at_close)
             yield browser
 
     async def on_ready():
@@ -592,7 +623,7 @@ def _canary(portal: _Portal) -> tuple:
     async def go():
         return await asyncio.wait_for(_run_canary(
             {"cookies": [], "origins": []}, host=portal.host, expected_identity=_expected(),
-            writer_plan=_plan((field,)),
+            writer_plan=_plan((field, *extra_fields)),
             writer_account=require_mcma_writer_account("acct-mcma-oujda", entity="MCMA", active=True),
             permit=_Permit(), on_ready_for_review=on_ready, on_phase=lambda phase: None,
             on_evidence=evidence.append, launcher=launcher, driver_factory=ModeNormalLiveDriver,
@@ -815,6 +846,44 @@ def test_a_charge_split_sinauto_did_not_recalculate_never_reaches_review(mode, r
     assert outcome == "WRITE_ABORTED", _why(evidence, portal)
     assert evidence["reason"] == reason, _why(evidence, portal)
     assert portal.open_at_review == []
+    assert portal.unexpected() == []
+
+
+def _part_intent(value: str) -> FormFieldIntent:
+    return FormFieldIntent(FormFieldSelector.PART_RESPONSABILITE, value,
+                           (RepairWorkflow.MODE_NORMAL, RepairWorkflow.GARAGE_CONVENTIONNE))
+
+
+def test_a_locked_part_responsabilite_at_0_with_a_plan_asking_100_saves_nothing():
+    """The live select is disabled; SinAuto holds 0 %, the dossier plan asks
+    for 100 %. The run stops before any click or save, naming both values,
+    and the select still holds 0 % when the window closes."""
+    with _Portal() as portal:
+        portal.charges = {"part": "0"}
+        outcome, evidence, _ = _canary(portal, (_part_intent("100"),))
+    assert outcome == "PART_RESPONSABILITE_LOCKED_0_PLAN_100", _why(evidence, portal)
+    assert evidence["reason"] == "PART_RESPONSABILITE_LOCKED_0_PLAN_100"
+    assert evidence["rows_written"] == 0
+    assert portal.writes() == [] and portal.create_bodies == [] and portal.saved == []
+    assert ("POST", DROPDOWN) not in _paths(portal)
+    assert not [r for r in evidence["records"] if r["reason"] in ("ROW_CREATE", "RUBRIQUE_LIST_READ")]
+    assert portal.part_at_close == [{"value": "0", "disabled": True}]
+    assert portal.open_at_review == []
+    assert portal.unexpected() == []
+
+
+@pytest.mark.parametrize("planned", ["100", None], ids=["plan-agrees", "not-planned"])
+def test_a_locked_part_responsabilite_that_agrees_is_kept_and_sinauto_calculates_both_charges(planned):
+    with _Portal() as portal:
+        portal.charges = {"part": "100"}
+        outcome, evidence, _ = _canary(portal, () if planned is None else (_part_intent(planned),))
+    assert outcome == "READY_FOR_HUMAN_REVIEW", _why(evidence, portal)
+    assert len(portal.writes()) == 3
+    [seen] = portal.charges_at_review
+    assert Decimal(seen["societaire"]["value"]) == Decimal("2856")   # 100 %: SinAuto puts it all on the societaire
+    assert Decimal(seen["mutuelle"]["value"]) == Decimal("0")
+    assert all(f["value"] == f["native"] for f in seen.values())
+    assert portal.part_at_close == [{"value": "100", "disabled": True}]
     assert portal.unexpected() == []
 
 

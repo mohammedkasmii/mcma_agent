@@ -69,10 +69,21 @@ FINISH_RESULTS = (
 # FINISH_RESULTS above -- same meaning (the worker itself gave up), a
 # different resulting automation_jobs status per mode (see dispatch.py's
 # own mapping tables).
+# The Mode Normal canary's pre-save stop when SinAuto has LOCKED the
+# mission's PartResponsabilite (a disabled select) at a value the dossier
+# plan contradicts: <portal %>_PLAN_<plan %>, both in {0, 50, 100}. Like
+# IDENTITY_FAILED, it is reported before any click or save, so it lands on
+# IDENTITY_FAILED with itself as the reason_code, which the run screen
+# shows the employee as both values.
+PART_RESPONSABILITE_LOCKED_RESULTS = (
+    "PART_RESPONSABILITE_LOCKED_0_PLAN_50", "PART_RESPONSABILITE_LOCKED_0_PLAN_100",
+    "PART_RESPONSABILITE_LOCKED_50_PLAN_0", "PART_RESPONSABILITE_LOCKED_50_PLAN_100",
+    "PART_RESPONSABILITE_LOCKED_100_PLAN_0", "PART_RESPONSABILITE_LOCKED_100_PLAN_50",
+)
 EXECUTE_FINISH_RESULTS = (
     "READY_FOR_HUMAN_REVIEW", "IDENTITY_FAILED", "WRITE_ABORTED", "RUNNER_CANCELLED",
     "SESSION_NOT_READY", "INPUT_OR_PLAN_MISMATCH", "INTERNAL_EXECUTION_ERROR", "LEASE_LOST",
-)
+) + PART_RESPONSABILITE_LOCKED_RESULTS
 
 # mirrors mcma.app.runners.dispatch.MAX_CLAIM_RESPONSE_BYTES / MAX_TYPED_INPUT_DEPTH
 # (P1 correction: the server now enforces these SAME bounds before a claim

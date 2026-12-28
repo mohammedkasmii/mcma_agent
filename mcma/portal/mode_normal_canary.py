@@ -67,7 +67,7 @@ import time
 from decimal import Decimal, InvalidOperation
 from typing import Awaitable, Callable, Optional
 
-from mcma.domain.enums import RepairWorkflow
+from mcma.domain.enums import FormFieldSelector, RepairWorkflow
 from mcma.domain.rubriques import MODE_NORMAL_TVA_RATES
 from mcma.portal.browser import launch_browser
 from mcma.portal.canary_network import ModeNormalCanaryNetworkPolicy, RowCreateExpectation, install_canary_guard
@@ -161,6 +161,24 @@ READ_CHARGES_JS = """() => {
         return all.length === 1 && typeof all[0].value === 'string' ? all[0].value : null; };
     return {mutuelle: read('#MontantChargeMutuelle'), societaire: read('#MontantChargeSocietaire'),
             remise: read('#MontantRemise'), reparation: read('#MontantReparation')};
+}"""
+# PartResponsabilite (captured 2026-12-28): a <select> of 0 % / 50 % / 100 %
+# that SinAuto renders DISABLED on the mission form; CalculerMontantCharge()
+# reads it for the charge split. Read before the first click of the fill:
+# a locked value is kept as it is (never selected, never typed); a locked
+# value the dossier plan contradicts stops the run before any save, with
+# both values (PART_RESPONSABILITE_LOCKED_<portal>_PLAN_<plan>).
+PART_RESPONSABILITE_VALUES = ("0", "50", "100")
+PART_RESPONSABILITE_LOCKED_RESULTS = frozenset(
+    f"PART_RESPONSABILITE_LOCKED_{portal}_PLAN_{plan}"
+    for portal in PART_RESPONSABILITE_VALUES for plan in PART_RESPONSABILITE_VALUES if portal != plan
+)
+READ_PART_RESPONSABILITE_JS = """() => {
+    const all = document.querySelectorAll('#PartResponsabilite');
+    if (all.length !== 1) { return {count: all.length}; }
+    const el = all[0];
+    return {count: 1, tag: el.tagName.toLowerCase(), locked: el.matches(':disabled') || el.readOnly === true,
+            value: typeof el.value === 'string' ? el.value : null};
 }"""
 # JS-number float noise in the page's own arithmetic, never a business tolerance.
 CHARGE_TOLERANCE = Decimal("0.01")
@@ -314,6 +332,29 @@ def canary_precondition_refusal(
     return None
 
 
+def part_responsabilite_value(raw: object) -> Optional[str]:
+    """"0", "50" or "100" (also "100.0000"); anything else is None."""
+    if not isinstance(raw, str):
+        return None
+    try:
+        value = Decimal(raw.strip())
+    except InvalidOperation:
+        return None
+    if value != value.to_integral_value():
+        return None
+    text = str(int(value))
+    return text if text in PART_RESPONSABILITE_VALUES else None
+
+
+class ResponsibilityLocked(Exception):
+    """SinAuto has locked PartResponsabilite at a value the plan
+    contradicts. Raised before any click; `result` names both values."""
+
+    def __init__(self, portal: str, planned: str):
+        self.result = f"PART_RESPONSABILITE_LOCKED_{portal}_PLAN_{planned}"
+        super().__init__(self.result)
+
+
 def parse_charge_amount(raw: object) -> Optional[Decimal]:
     """A charge field as SinAuto leaves it: the server-rendered ".0000" form,
     the JS number its calculation writes ("1428", "1999.1999999999998"), or
@@ -375,6 +416,7 @@ class _Run:
         self.mutated = False
         # rubrique -> the IdRapportDefDet the portal named for this run's create
         self.created: dict = {}
+        self.part_locked: Optional[str] = None   # SinAuto's locked PartResponsabilite, kept as is
 
     def guard(self) -> None:
         if self.closed.is_set():
@@ -428,6 +470,46 @@ class _Run:
             raise IdentityNotConfirmed(f"WORKFLOW_INDETERMINATE_{exc.reason}") from None
         except WorkflowMismatch:
             raise IdentityNotConfirmed("WORKFLOW_NOT_MODE_NORMAL") from None
+
+    async def _read_part_responsabilite(self) -> tuple:
+        """(value, locked) of the one PartResponsabilite select, or
+        IdentityNotConfirmed -- never a guess."""
+        info = await self.evaluate(READ_PART_RESPONSABILITE_JS, reason="PART_RESPONSABILITE_UNREADABLE")
+        if not isinstance(info, dict) or info.get("count") != 1 or info.get("tag") != "select":
+            raise IdentityNotConfirmed("PART_RESPONSABILITE_UNREADABLE")
+        value = part_responsabilite_value(info.get("value"))
+        if value is None or not isinstance(info.get("locked"), bool):
+            raise IdentityNotConfirmed("PART_RESPONSABILITE_UNREADABLE")
+        return value, info["locked"]
+
+    def _planned_part_responsabilite(self) -> Optional[str]:
+        planned = [i for i in self.plan.form_field_intents if i.selector is FormFieldSelector.PART_RESPONSABILITE]
+        if not planned:
+            return None
+        if len(planned) != 1 or part_responsabilite_value(planned[0].value) is None:
+            raise IdentityNotConfirmed("PART_RESPONSABILITE_PLAN_UNREADABLE")
+        return part_responsabilite_value(planned[0].value)
+
+    async def check_part_responsabilite(self) -> None:
+        """Before the first click of the fill. A value SinAuto has locked is
+        kept; if the plan asks for another one, nothing is saved."""
+        value, locked = await self._read_part_responsabilite()
+        planned = self._planned_part_responsabilite()
+        if not locked:
+            return  # an editable field is filled from the plan with the other header fields
+        if planned is not None and planned != value:
+            raise ResponsibilityLocked(value, planned)
+        self.part_locked = value
+
+    async def recheck_part_responsabilite(self) -> None:
+        if self.part_locked is None:
+            return
+        try:
+            value, locked = await self._read_part_responsabilite()
+        except IdentityNotConfirmed:
+            raise CanaryAbort("PART_RESPONSABILITE_CHANGED") from None
+        if not locked or value != self.part_locked:
+            raise CanaryAbort("PART_RESPONSABILITE_CHANGED")
 
     async def recheck_identity(self) -> None:
         try:
@@ -570,8 +652,15 @@ class _Run:
 
     # -- header fields, calculation, summary -----------------------------
 
+    def _fields_to_fill(self) -> tuple:
+        """The plan's header fields, minus a PartResponsabilite SinAuto has
+        locked (already checked equal to the plan, or not planned)."""
+        if self.part_locked is None:
+            return tuple(self.plan.form_field_intents)
+        return tuple(i for i in self.plan.form_field_intents if i.selector is not FormFieldSelector.PART_RESPONSABILITE)
+
     async def fill_and_verify_fields(self) -> None:
-        for intent in self.plan.form_field_intents:
+        for intent in self._fields_to_fill():
             selector = f"#{intent.selector.value}"
             await self.lease()
             self.guard()
@@ -587,7 +676,7 @@ class _Run:
             if not ok:
                 raise CanaryAbort("FIELD_FILL_FAILED")
             self.guard()
-        for intent in self.plan.form_field_intents:
+        for intent in self._fields_to_fill():
             selector = f"#{intent.selector.value}"
             observed = await self.evaluate(READ_FIELD_JS, selector, reason="FIELD_UNREADABLE")
             if observed == intent.value:
@@ -608,6 +697,7 @@ class _Run:
         except Exception:
             raise CanaryAbort("NATIVE_CALCULATION_FAILED") from None
         self.guard()
+        await self.recheck_part_responsabilite()
         await self.recalculate_charges()
         await self.page.wait_for_timeout(self.readback_interval_ms)
 
@@ -674,8 +764,10 @@ async def run_mode_normal_golden_canary(
 ) -> str:
     """The production entry point. It takes no host: the canary always
     targets DEFAULT_SINAUTO_HOST, in a VISIBLE browser on the employee's
-    workstation. Returns READY_FOR_HUMAN_REVIEW, IDENTITY_FAILED or
-    WRITE_ABORTED (the executor's WRITER_ALLOWED_RESULTS). Does not return
+    workstation. Returns READY_FOR_HUMAN_REVIEW, IDENTITY_FAILED,
+    WRITE_ABORTED, or -- before any save -- one of
+    PART_RESPONSABILITE_LOCKED_RESULTS (the executor's
+    WRITER_ALLOWED_RESULTS). Does not return
     until the visible browser is closed (or, after an abort that followed a
     mutation, the hold timeout elapses); cancellation closes it and
     propagates."""
@@ -779,9 +871,17 @@ async def _run_canary(
                     raise IdentityNotConfirmed("FORM_LOAD_NOT_OBSERVED")
                 await run.confirm_identity(form)
                 run.guard()
+                # Before the first click: SinAuto's locked PartResponsabilite.
+                await run.check_part_responsabilite()
+                run.guard()
                 policy.enter_mission()
             except CanaryAbort:
                 raise
+            except ResponsibilityLocked as exc:
+                policy.abort()
+                emit(exc.result, exc.result, policy, run)
+                await _close_context()
+                return exc.result
             except IdentityNotConfirmed as exc:
                 policy.abort()
                 emit(WRITE_OUTCOME_IDENTITY_FAILED, exc.reason, policy, run)

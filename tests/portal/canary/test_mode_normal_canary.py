@@ -920,3 +920,86 @@ def test_another_image_request_of_type_other_still_stops_the_fill():
     ev = _aborted(harness)
     assert ev["reason"] == "NETWORK_VIOLATION"
     assert harness.portal.writes() == []
+
+
+# --------------------------------------------------------------------- #
+# PartResponsabilite: SinAuto's locked value is kept; a contradicting plan
+# stops the run before any click or save, naming both values
+# --------------------------------------------------------------------- #
+
+def _part_plan(value=None):
+    plan = _plan()
+    fields = () if value is None else (
+        FormFieldIntent(FormFieldSelector.PART_RESPONSABILITE, value,
+                        (RepairWorkflow.MODE_NORMAL, RepairWorkflow.GARAGE_CONVENTIONNE)),)
+    return plan, _writer_plan(plan, form_fields=fields)
+
+
+def _part(value="0", locked=True, **kw):
+    return dict({"count": 1, "tag": "select", "locked": locked, "value": value}, **kw)
+
+
+@pytest.mark.parametrize("portal,planned", [("0", "100"), ("0", "50"), ("100", "0"), ("50", "100")])
+def test_a_locked_part_responsabilite_the_plan_contradicts_stops_before_any_save(portal, planned):
+    harness = replay.Harness(lambda page: setattr(page, "part", _part(portal)))
+    plan, writer_plan = _part_plan(planned)
+    outcome, ready, evidence = _run(harness, plan=plan, writer_plan=writer_plan)
+    assert outcome == f"PART_RESPONSABILITE_LOCKED_{portal}_PLAN_{planned}"
+    assert evidence[-1]["reason"] == outcome and evidence[-1]["rows_written"] == 0
+    assert ready == []
+    assert harness.page.calls == []           # not even #VehRepareI was clicked
+    assert harness.portal.writes() == []
+    assert not [r for r in evidence[-1]["records"] if r["reason"] in ("ROW_CREATE", "RUBRIQUE_LIST_READ")]
+
+
+@pytest.mark.parametrize("planned", ["0", None], ids=["plan-agrees", "not-planned"])
+def test_a_locked_part_responsabilite_is_kept_and_the_fill_continues(planned):
+    harness = replay.Harness()
+    plan, writer_plan = _part_plan(planned)
+    outcome, ready, evidence = _run(harness, plan=plan, writer_plan=writer_plan)
+    assert outcome == "READY_FOR_HUMAN_REVIEW", evidence[-1]["reason"]
+    assert ready == [True]
+    assert not [c for c in harness.page.calls if isinstance(c, tuple) and c[1] == "#PartResponsabilite"]
+    assert harness.page.part_read_count == 2   # before the first click, and again before the recalculation
+    assert harness.page.calls.index("recalculate") > max(
+        i for i, c in enumerate(harness.page.calls) if c == "checkmark")
+    assert len(harness.portal.writes()) == 4
+
+
+def test_an_editable_part_responsabilite_is_filled_from_the_plan():
+    harness = replay.Harness(lambda page: setattr(page, "part", _part("0", locked=False)))
+    plan, writer_plan = _part_plan("100")
+    outcome, _, evidence = _run(harness, plan=plan, writer_plan=writer_plan)
+    assert outcome == "READY_FOR_HUMAN_REVIEW", evidence[-1]["reason"]
+    # (the harness reports every header field as an input; a live select goes through safe_select_option)
+    assert [c for c in harness.page.calls if isinstance(c, tuple) and c[1] == "#PartResponsabilite"] == [
+        ("fill", "#PartResponsabilite", "100")]
+
+
+@pytest.mark.parametrize("part", [
+    {"count": 0}, {"count": 2}, _part(tag="input"), _part("25"), _part("abc"), _part(None), _part(locked=None),
+], ids=["absent", "two", "not-a-select", "unknown-share", "not-a-number", "no-value", "lock-unknown"])
+def test_an_unreadable_part_responsabilite_stops_before_any_save(part):
+    harness = replay.Harness(lambda page: setattr(page, "part", part))
+    plan, writer_plan = _part_plan("0")
+    outcome, _, evidence = _run(harness, plan=plan, writer_plan=writer_plan)
+    assert outcome == "IDENTITY_FAILED"
+    assert evidence[-1]["reason"] == "PART_RESPONSABILITE_UNREADABLE"
+    assert harness.page.calls == [] and harness.portal.writes() == []
+
+
+@pytest.mark.parametrize("second", [_part("50"), _part("0", locked=False), {"count": 0}],
+                         ids=["value-changed", "unlocked", "gone"])
+def test_a_locked_part_responsabilite_that_changes_during_the_fill_never_reaches_review(second):
+    harness = replay.Harness(lambda page: setattr(page, "part_reads", [_part("0"), second]))
+    plan, writer_plan = _part_plan("0")
+    outcome, ready, evidence = _run(harness, plan=plan, writer_plan=writer_plan)
+    assert outcome == "WRITE_ABORTED" and ready == []
+    assert evidence[-1]["reason"] == "PART_RESPONSABILITE_CHANGED"
+    assert "recalculate" not in harness.page.calls
+
+
+def test_the_locked_results_are_exactly_the_runner_protocol_set():
+    from mcma.app.workstation_runner import execute_executor, protocol
+    assert canary_module.PART_RESPONSABILITE_LOCKED_RESULTS == set(protocol.PART_RESPONSABILITE_LOCKED_RESULTS)
+    assert canary_module.PART_RESPONSABILITE_LOCKED_RESULTS <= execute_executor.WRITER_ALLOWED_RESULTS

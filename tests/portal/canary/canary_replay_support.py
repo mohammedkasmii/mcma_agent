@@ -32,6 +32,7 @@ from mcma.portal.mode_normal_canary import (
     FIELD_TAG_JS,
     NATIVE_RECALCULATION_JS,
     PROBE_CALCULATIONS_JS,
+    READ_PART_RESPONSABILITE_JS,
     READ_CHARGES_JS,
     READ_EDITING_ROW_JS,
     READ_FIELD_JS,
@@ -254,6 +255,10 @@ class FakePage:
         self.recalc_ok = True
         self.recalculated = False
         self.charges_override = None        # callable(ttc: Decimal) -> dict, or a list of them (one per read)
+        # PartResponsabilite as the live form renders it: one disabled select
+        self.part = {"count": 1, "tag": "select", "locked": True, "value": "0"}
+        self.part_reads: list = []          # a dict per read, overriding self.part (then self.part)
+        self.part_read_count = 0            # reads only -- page.calls lists mutations
         self.ajouter_request = False
         self.calc_request = False
         self.save_requests = 1              # creates sent per checkmark click
@@ -361,6 +366,9 @@ class FakePage:
             ht = sum((Decimal(r["MontantHT"]) for r in self.portal.saved), Decimal("0"))
             tva = sum((Decimal(r["Taxe"]) for r in self.portal.saved), Decimal("0"))
             return {"total_tva": f"{tva:.2f}", "total_ttc": f"{ht + tva:.2f}"}
+        if script is READ_PART_RESPONSABILITE_JS:
+            self.part_read_count += 1
+            return dict(self.part_reads.pop(0)) if self.part_reads else dict(self.part)
         if script is NATIVE_RECALCULATION_JS:
             self.calls.append("recalculate")
             self.recalculated = True

@@ -33,6 +33,22 @@ import styles from "./AgentRunScreen.module.css";
 const SAFETY_SENTENCE =
   "Aucune validation finale ni clôture n'est effectuée automatiquement.";
 
+/**
+ * The Mode Normal agent's stop before any save: SinAuto has locked the
+ * mission's part de responsabilité at a value the dossier contradicts. The
+ * backend records it as IDENTITY_FAILED with both values in the reason.
+ */
+const LOCKED_RESPONSIBILITY = /^PART_RESPONSABILITE_LOCKED_(0|50|100)_PLAN_(0|50|100)$/;
+
+function lockedResponsibility(job: Job): { readonly portal: string; readonly plan: string } | null {
+  if (job.status !== "IDENTITY_FAILED" || job.reasonCode === null) return null;
+  const match = LOCKED_RESPONSIBILITY.exec(job.reasonCode);
+  const portal = match?.[1];
+  const plan = match?.[2];
+  if (portal === undefined || plan === undefined || portal === plan) return null;
+  return { portal, plan };
+}
+
 /** What the backend is doing at each in-flight execution stage. */
 const EXECUTION_STAGE_COPY: Partial<Record<JobStatus, string>> = {
   QUEUED: "Le run attend son tour.",
@@ -427,6 +443,38 @@ function ExecutionView({ account, job }: { readonly account: PortalAccount; read
 
   if (job.status === "HUMAN_CONFIRMED_COMPLETE") {
     return <ConfirmedView account={account} job={job} />;
+  }
+
+  const locked = lockedResponsibility(job);
+  if (locked !== null) {
+    return (
+      <RunFrame account={account} stage="execution">
+        <Panel title="Exécution" aside={<JobHeadline job={job} />}>
+          <div className={styles.blocked} role="alert">
+            <p className={styles.blockedTitle}>
+              Part de responsabilité différente — exécution arrêtée
+            </p>
+            <p className={styles.blockedTag}>Aucune écriture</p>
+            <p className={styles.blockedBody}>
+              SinAuto a verrouillé la part de responsabilité de cette mission à une valeur
+              différente de celle du dossier. L'agent l'a laissée inchangée et s'est arrêté avant
+              d'enregistrer la moindre rubrique.
+            </p>
+            <dl className={styles.comparison}>
+              <dt>Dans SinAuto (verrouillée)</dt>
+              <dd>{locked.portal}&nbsp;%</dd>
+              <dt>Dans le dossier</dt>
+              <dd>{locked.plan}&nbsp;%</dd>
+            </dl>
+            <p className={styles.blockedBody}>
+              Faites corriger la part de responsabilité, dans le dossier ou dans SinAuto, avant de
+              relancer un run.
+            </p>
+            <p className={styles.blockedBody}>{SAFETY_SENTENCE}</p>
+          </div>
+        </Panel>
+      </RunFrame>
+    );
   }
 
   const failure = EXECUTION_FAILURES[job.status];

@@ -259,6 +259,40 @@ describe("execution planning that stops before writing", () => {
     }
   });
 
+  it("shows both values when SinAuto has locked a different part de responsabilité", async () => {
+    backend({
+      job: {
+        ...EXECUTION_JOB_WIRE,
+        status: "IDENTITY_FAILED",
+        reason_code: "PART_RESPONSABILITE_LOCKED_0_PLAN_100",
+      },
+    });
+    renderAppAt(runPath(A, EXECUTION_JOB_WIRE.job_id));
+
+    expect(
+      await screen.findByText("Part de responsabilité différente — exécution arrêtée"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Dans SinAuto (verrouillée)").nextElementSibling?.textContent).toBe(
+      "0\u00a0%",
+    );
+    expect(screen.getByText("Dans le dossier").nextElementSibling?.textContent).toBe("100\u00a0%");
+    expect(screen.getByText("Aucune écriture")).toBeInTheDocument();
+    expect(screen.getByText(/avant d'enregistrer la moindre rubrique/)).toBeInTheDocument();
+    expect(screen.queryByText(/Identité non confirmée — exécution arrêtée/)).toBeNull();
+    expect(screen.queryByRole("button", { name: /Relancer|Reprendre|Réessayer/ })).toBeNull();
+  });
+
+  it("keeps the identity message for any other IDENTITY_FAILED reason", async () => {
+    for (const reason_code of [null, "SESSION_NOT_READY", "PART_RESPONSABILITE_LOCKED_0_PLAN_0",
+      "PART_RESPONSABILITE_LOCKED_25_PLAN_100"]) {
+      backend({ job: { ...EXECUTION_JOB_WIRE, status: "IDENTITY_FAILED", reason_code } });
+      const view = renderAppAt(runPath(A, EXECUTION_JOB_WIRE.job_id));
+      expect(await screen.findByText(/Identité non confirmée — exécution arrêtée/)).toBeInTheDocument();
+      expect(screen.queryByText(/Part de responsabilité différente/)).toBeNull();
+      view.unmount();
+    }
+  });
+
   it("keeps the forward-looking sentence only while the run is really moving", async () => {
     backend({ job: EXECUTION_JOB_WIRE });
     renderAppAt(runPath(A, EXECUTION_JOB_WIRE.job_id));

@@ -83,12 +83,25 @@ from mcma.planning.registry import WorkflowRegistry
 # it byte-for-byte identical).
 _MCMA_RUNNER_ACCOUNT_IDS = ("acct-mcma-oujda", "acct-mcma-nador")
 
+# The Mode Normal canary's pre-save stop when SinAuto has LOCKED the
+# mission's PartResponsabilite (a disabled select) at a value the dossier
+# plan contradicts: <portal %>_PLAN_<plan %>, both in {0, 50, 100}. Like
+# IDENTITY_FAILED, it is reported before any click or save, so it lands on
+# IDENTITY_FAILED with itself as the reason_code, which the run screen
+# shows the employee as both values.
+PART_RESPONSABILITE_LOCKED_RESULTS = frozenset(
+    {
+        "PART_RESPONSABILITE_LOCKED_0_PLAN_50", "PART_RESPONSABILITE_LOCKED_0_PLAN_100",
+        "PART_RESPONSABILITE_LOCKED_50_PLAN_0", "PART_RESPONSABILITE_LOCKED_50_PLAN_100",
+        "PART_RESPONSABILITE_LOCKED_100_PLAN_0", "PART_RESPONSABILITE_LOCKED_100_PLAN_50",
+    }
+)
 EXECUTE_FINISH_RESULTS = frozenset(
     {
         "READY_FOR_HUMAN_REVIEW", "IDENTITY_FAILED", "WRITE_ABORTED", "RUNNER_CANCELLED",
         "SESSION_NOT_READY", "INPUT_OR_PLAN_MISMATCH", "INTERNAL_EXECUTION_ERROR", "LEASE_LOST",
     }
-)
+) | PART_RESPONSABILITE_LOCKED_RESULTS
 
 # Correction (Phase 1C-C, finding 6): the NARROW subset of EXECUTE_FINISH_
 # RESULTS the injected `perform_execute_write` callable is itself allowed
@@ -107,7 +120,10 @@ EXECUTE_FINISH_RESULTS = frozenset(
 # truthful report of its own write outcome -- so any such value, any
 # unrecognized string, or any non-string value at all is treated
 # identically: INTERNAL_EXECUTION_ERROR, exactly like an exception.
-WRITER_ALLOWED_RESULTS = frozenset({"READY_FOR_HUMAN_REVIEW", "IDENTITY_FAILED", "WRITE_ABORTED"})
+# The canary's locked-PartResponsabilite stop is its own pre-save outcome too.
+WRITER_ALLOWED_RESULTS = frozenset({"READY_FOR_HUMAN_REVIEW", "IDENTITY_FAILED", "WRITE_ABORTED"}) | (
+    PART_RESPONSABILITE_LOCKED_RESULTS
+)
 
 
 class SessionStoreProtocol(Protocol):

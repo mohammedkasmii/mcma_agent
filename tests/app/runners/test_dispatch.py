@@ -1783,6 +1783,9 @@ def test_execute_finish_ready_for_human_review_chains_through_the_full_write_pat
     ("IDENTITY_FAILED", None),
     ("SESSION_NOT_READY", "SESSION_NOT_READY"),
     ("INPUT_OR_PLAN_MISMATCH", "INPUT_OR_PLAN_MISMATCH"),
+    # the canary's pre-save stop on a locked PartResponsabilite: both values, as the reason
+    ("PART_RESPONSABILITE_LOCKED_0_PLAN_100", "PART_RESPONSABILITE_LOCKED_0_PLAN_100"),
+    ("PART_RESPONSABILITE_LOCKED_100_PLAN_50", "PART_RESPONSABILITE_LOCKED_100_PLAN_50"),
 ])
 def test_execute_finish_pre_write_failures_land_identity_failed(conn, encryptor, result, expected_reason):
     """These three outcomes can only ever be reported BEFORE the injected
@@ -1803,7 +1806,21 @@ def test_execute_finish_pre_write_failures_land_identity_failed(conn, encryptor,
         "SELECT status, outcome_code FROM workstation_job_dispatch WHERE job_id = ?", (envelope.job_id,)
     ).fetchone()
     assert row["status"] == "FAILED"
-    assert row["outcome_code"] == result
+    # a locked-PartResponsabilite stop is an IDENTITY_FAILED in the dispatch row's closed outcome list
+    assert row["outcome_code"] == ("IDENTITY_FAILED" if result.startswith("PART_RESPONSABILITE_LOCKED_") else result)
+
+
+def test_a_retried_locked_part_responsabilite_finish_is_answered_identically_only_for_the_same_values(
+        conn, encryptor):
+    user, runner = _world(conn)
+    envelope, p, _parent = _running_execute(conn, encryptor, user=user, runner=runner)
+    first = _finish_execute(conn, p, envelope, "PART_RESPONSABILITE_LOCKED_0_PLAN_100")
+    again = _finish_execute(conn, p, envelope, "PART_RESPONSABILITE_LOCKED_0_PLAN_100")
+    assert again["status"] == first["status"] == "FAILED"
+    assert again["job_status"] == "IDENTITY_FAILED"
+    for other in ("PART_RESPONSABILITE_LOCKED_0_PLAN_50", "IDENTITY_FAILED"):
+        with pytest.raises(UserInputError):
+            _finish_execute(conn, p, envelope, other)
 
 
 @pytest.mark.parametrize("result,expected_reason", [
@@ -2216,3 +2233,11 @@ def test_execute_renewal_refused_once_not_ready_then_natural_expiry_lands_interr
     assert row["outcome_code"] == "LEASE_EXPIRED"
     job = conn.execute("SELECT status FROM automation_jobs WHERE job_id = ?", (envelope.job_id,)).fetchone()
     assert job["status"] == "INTERRUPTED_NEEDS_HUMAN_REVIEW"
+
+
+def test_the_locked_part_responsabilite_results_are_the_six_disagreeing_pairs():
+    from mcma.app.runners.dispatch import EXECUTE_FINISH_RESULTS, PART_RESPONSABILITE_LOCKED_RESULTS
+    values = ("0", "50", "100")
+    assert PART_RESPONSABILITE_LOCKED_RESULTS == {
+        f"PART_RESPONSABILITE_LOCKED_{a}_PLAN_{b}" for a in values for b in values if a != b}
+    assert PART_RESPONSABILITE_LOCKED_RESULTS <= EXECUTE_FINISH_RESULTS
