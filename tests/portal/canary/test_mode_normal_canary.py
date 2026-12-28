@@ -9,6 +9,7 @@ these scenarios is test_canary_isolated_browser.py.
 All dossier data is synthetic (the redacted 8,000 MAD shape)."""
 
 import asyncio
+import copy
 import inspect
 from decimal import Decimal
 
@@ -267,14 +268,45 @@ def test_an_ambiguous_search_never_opens_any_mission():
     assert harness.portal.received == [("GET", replay.SEARCH_PAGE), ("POST", replay.SEARCH)]
 
 
-@pytest.mark.parametrize("workflow", [{"normal": False, "pec": True}, {"normal": True, "pec": True},
-                                      {"normal": False, "pec": False}])
-def test_a_mission_that_is_not_mode_normal_ends_identity_failed_with_zero_writes(workflow):
-    harness = replay.Harness(lambda page: page.workflow.update(workflow))
-    outcome, _, evidence = _run(harness)
+def _live_form(base, **change):
+    form = copy.deepcopy(base)
+    if "value" in change:
+        form["modes"][0]["value"] = change.pop("value")
+    if change.pop("no_label", False):
+        form["modes"] = []
+    if change.pop("two_labels", False):
+        form["modes"].append(dict(form["modes"][0]))
+    if "editable" in change:
+        form["modes"][0]["readOnly"] = not change.pop("editable")
+    form["counts"].update(change.pop("counts", {}))
+    assert not change
+    return form
+
+
+@pytest.mark.parametrize("form,reason", [
+    (replay.LIVE_GC_FORM, "WORKFLOW_NOT_MODE_NORMAL"),
+    # the table alone is on both forms: no label, no decision
+    (_live_form(replay.LIVE_NORMAL_FORM, no_label=True), "WORKFLOW_INDETERMINATE_MODE_FIELD_COUNT"),
+    (_live_form(replay.LIVE_NORMAL_FORM, two_labels=True), "WORKFLOW_INDETERMINATE_MODE_FIELD_COUNT"),
+    (_live_form(replay.LIVE_NORMAL_FORM, editable=True), "WORKFLOW_INDETERMINATE_MODE_FIELD_NOT_READ_ONLY"),
+    (_live_form(replay.LIVE_NORMAL_FORM, value="AUTRE MODE"), "WORKFLOW_INDETERMINATE_MODE_LABEL_UNKNOWN"),
+    (_live_form(replay.LIVE_NORMAL_FORM, counts={"table#RapportDetTable": 0}),
+     "WORKFLOW_INDETERMINATE_SUPPORTING_FIELDS"),
+    (_live_form(replay.LIVE_NORMAL_FORM, counts={"input#MontantReparation": 0}),
+     "WORKFLOW_INDETERMINATE_SUPPORTING_FIELDS"),
+    (_live_form(replay.LIVE_NORMAL_FORM, counts={"table#DevisDetTableVal": 1, "#blocDevisValide": 1}),
+     "WORKFLOW_INDETERMINATE_CONFLICTING_MARKERS"),
+    (_live_form(replay.LIVE_GC_FORM, value="MODE NORMAL"), "WORKFLOW_INDETERMINATE_CONFLICTING_MARKERS"),
+], ids=["garage-conventionne", "no-label-table-only", "two-labels", "editable-label", "unknown-label",
+        "no-table", "no-totals", "devis-tables-present", "normal-label-on-gc-form"])
+def test_a_mission_that_is_not_plainly_mode_normal_ends_identity_failed_with_zero_writes(form, reason):
+    harness = replay.Harness(lambda page: setattr(page, "workflow", copy.deepcopy(form)))
+    outcome, ready, evidence = _run(harness)
     assert outcome == "IDENTITY_FAILED"
-    assert evidence[-1]["reason"] == "IDENTITY_OR_NAVIGATION_FAILED"
+    assert evidence[-1]["reason"] == reason
+    assert ready == []
     assert harness.page.calls == [] and harness.portal.writes() == []
+    assert not [r for r in evidence[-1]["records"] if r["reason"] in ("ROW_CREATE", "RUBRIQUE_LIST_READ")]
 
 
 @pytest.mark.parametrize("step,reply,reason", [

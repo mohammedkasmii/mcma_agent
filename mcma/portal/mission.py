@@ -35,6 +35,15 @@ Both markers of a set must be present for that workflow to count as
 detected (stronger than "any one"); if both workflows' marker sets are
 present, or neither is, detection fails closed with WorkflowIndeterminate
 -- ambiguity is never resolved by picking one.
+
+Those markers describe the recovered MOCK markup (mock_server.py, frozen),
+which the loopback-only generic writer runs against. The LIVE form is
+different (captured 2026-12-28): its repair table is `#RapportDetTable` --
+on the Garage Conventionne form too -- and there is no `#tableRapportDet`.
+The live path (the supervised canary) therefore uses
+`detect_live_workflow`: the single read-only `input#modeReparation` label,
+confirmed by the supporting table and totals fields and by the absence (or,
+for Garage Conventionne, the presence) of that workflow's own devis tables.
 """
 
 from __future__ import annotations
@@ -44,6 +53,7 @@ from typing import Optional
 from urllib.parse import quote
 
 from mcma.domain.enums import RepairWorkflow
+from mcma.domain.normalize import normalize_text
 from mcma.portal.capabilities import SearchIdentifiers
 from mcma.portal.identity import observe_identity  # noqa: F401 -- re-exported, see below
 
@@ -138,7 +148,12 @@ class WorkflowDetectionError(Exception):
 
 class WorkflowIndeterminate(WorkflowDetectionError):
     """Both workflows' exclusive markers were present, or neither was.
-    Ambiguity is never resolved by guessing; it always fails closed."""
+    Ambiguity is never resolved by guessing; it always fails closed.
+    `reason` is a short code (the live detector's; "MARKERS" otherwise)."""
+
+    def __init__(self, message: str = "", reason: str = "MARKERS"):
+        super().__init__(message or reason)
+        self.reason = reason
 
 
 class WorkflowMismatch(WorkflowDetectionError):
@@ -162,6 +177,76 @@ async def detect_observed_workflow(page) -> RepairWorkflow:
     if not normal_present and not pec_present:
         raise WorkflowIndeterminate("neither workflow's exclusive markers are present")
     return RepairWorkflow.MODE_NORMAL if normal_present else RepairWorkflow.GARAGE_CONVENTIONNE
+
+
+# --------------------------------------------------------------------- #
+# Live workflow detection (the captured SinAuto mission form, 2026-12-28)
+# --------------------------------------------------------------------- #
+
+# The single read-only label field. The same id is ALSO on several
+# <div class="form-group"> wrappers of the live form, so only the input is
+# read, and exactly one must exist.
+LIVE_MODE_FIELD = "input#modeReparation"
+_LIVE_MODE_LABELS = {
+    normalize_text("MODE NORMAL"): RepairWorkflow.MODE_NORMAL,
+    normalize_text("GARAGE CONVENTIONNÉ"): RepairWorkflow.GARAGE_CONVENTIONNE,
+}
+# On both captured forms, exactly once each: the repair table and the
+# summary fields the page itself fills after every saved row (MontantTVA,
+# MontantReparation = the rows' TTC, MontantVetusteTotal).
+LIVE_SUPPORTING_SELECTORS = (
+    "table#RapportDetTable", "input#MontantReparation", "input#MontantTVA", "input#MontantVetusteTotal",
+)
+# Only on the Garage Conventionne form, exactly once each.
+LIVE_GC_SELECTORS = ("table#DevisDetTable", "table#DevisDetTableVal", "#blocDevisValide", "input#DevisMontantTTC")
+LIVE_COUNTED_SELECTORS = LIVE_SUPPORTING_SELECTORS + LIVE_GC_SELECTORS
+
+LIVE_WORKFLOW_JS = """(sel) => {
+    const modes = Array.from(document.querySelectorAll(sel.mode)).map((el) => ({
+        readOnly: el.readOnly === true, disabled: el.disabled === true, type: String(el.type || ''),
+        value: typeof el.value === 'string' ? el.value : null,
+    }));
+    const counts = {};
+    for (const s of sel.counted) { counts[s] = document.querySelectorAll(s).length; }
+    return {modes: modes, counts: counts};
+}"""
+
+
+def classify_live_workflow(facts: object) -> RepairWorkflow:
+    """Pure. The workflow the live form shows, or WorkflowIndeterminate with
+    a reason code -- never a guess, never decided by one table id."""
+    if not isinstance(facts, dict):
+        raise WorkflowIndeterminate(reason="LIVE_FORM_UNREADABLE")
+    modes, counts = facts.get("modes"), facts.get("counts")
+    if not isinstance(modes, list) or not isinstance(counts, dict):
+        raise WorkflowIndeterminate(reason="LIVE_FORM_UNREADABLE")
+    if len(modes) != 1 or not isinstance(modes[0], dict):
+        raise WorkflowIndeterminate(reason="MODE_FIELD_COUNT")
+    mode = modes[0]
+    if mode.get("readOnly") is not True or mode.get("disabled") is not False or mode.get("type") != "text":
+        raise WorkflowIndeterminate(reason="MODE_FIELD_NOT_READ_ONLY")
+    value = mode.get("value")
+    workflow = _LIVE_MODE_LABELS.get(normalize_text(value)) if isinstance(value, str) else None
+    if workflow is None:
+        raise WorkflowIndeterminate(reason="MODE_LABEL_UNKNOWN")
+
+    def count(selector: str) -> object:
+        n = counts.get(selector)
+        return n if isinstance(n, int) and not isinstance(n, bool) else None
+
+    if any(count(s) != 1 for s in LIVE_SUPPORTING_SELECTORS):
+        raise WorkflowIndeterminate(reason="SUPPORTING_FIELDS")
+    wanted = 1 if workflow is RepairWorkflow.GARAGE_CONVENTIONNE else 0
+    if any(count(s) != wanted for s in LIVE_GC_SELECTORS):
+        raise WorkflowIndeterminate(reason="CONFLICTING_MARKERS")
+    return workflow
+
+
+async def detect_live_workflow(page) -> RepairWorkflow:
+    facts = await page.evaluate(
+        LIVE_WORKFLOW_JS, {"mode": LIVE_MODE_FIELD, "counted": list(LIVE_COUNTED_SELECTORS)}
+    )
+    return classify_live_workflow(facts)
 
 
 def require_workflow_agreement(planned: RepairWorkflow, observed: RepairWorkflow) -> None:

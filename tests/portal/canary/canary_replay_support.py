@@ -19,13 +19,14 @@ guard, as the real checkmark handler would."""
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 from contextlib import asynccontextmanager
 from decimal import Decimal
 from typing import Any, Optional
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit
 
-from mcma.portal.mission import _DETECT_WORKFLOW_JS
+from mcma.portal.mission import LIVE_WORKFLOW_JS
 from mcma.portal.mode_normal_canary import (
     EDITING_ROW_COUNT_JS,
     FIELD_TAG_JS,
@@ -45,6 +46,18 @@ INDEX = "/SinAuto_MCMA/expertise/gestionExpert/index"
 ROWS = "/SinAuto_MCMA/expertise/gestionExpert/listeRapportDefDet"
 SAVE = "/SinAuto_MCMA/expertise/gestionExpert/createRapportDefDet"
 DROPDOWN = "/SinAuto_MCMA/gestion/reparation/listeRubriqueFactureDet/"
+
+# What the live detector reads on the captured forms (2026-12-28): the one
+# read-only input#modeReparation and the counted selectors.
+_LIVE_MODE = {"readOnly": True, "disabled": False, "type": "text"}
+_SHARED = {"table#RapportDetTable": 1, "input#MontantReparation": 1, "input#MontantTVA": 1,
+           "input#MontantVetusteTotal": 1}
+LIVE_NORMAL_FORM = {"modes": [dict(_LIVE_MODE, value="MODE NORMAL")],
+                    "counts": dict(_SHARED, **{"table#DevisDetTable": 0, "table#DevisDetTableVal": 0,
+                                               "#blocDevisValide": 0, "input#DevisMontantTTC": 0})}
+LIVE_GC_FORM = {"modes": [dict(_LIVE_MODE, value="GARAGE CONVENTIONNÉ")],
+                "counts": dict(_SHARED, **{"table#DevisDetTable": 1, "table#DevisDetTableVal": 1,
+                                           "#blocDevisValide": 1, "input#DevisMontantTTC": 1})}
 FAVICON = "/SinAuto_MCMA/public/images/logo-mcma.ico"
 UPDATE = "/SinAuto_MCMA/expertise/gestionExpert/updateRapportDefDet"
 DELETE = "/SinAuto_MCMA/expertise/gestionExpert/deleteRapportDefDet"
@@ -228,7 +241,7 @@ class FakePage:
         self.dom_form: Any = None
         self.editing: Any = None
         self.fields: dict = {}
-        self.workflow = {"normal": True, "pec": False}
+        self.workflow = copy.deepcopy(LIVE_NORMAL_FORM)
         self.form_loads_by_script = True
         self.extra_index_xhr = False
         # The live index's own background requests, sent before getMission.
@@ -326,8 +339,8 @@ class FakePage:
                 counts[name] = 1 if present else 0
                 values[name] = self.dom_form[name] if present else None
             return {"counts": counts, "values": values}
-        if script is _DETECT_WORKFLOW_JS:
-            return dict(self.workflow)
+        if script is LIVE_WORKFLOW_JS:
+            return copy.deepcopy(self.workflow)
         if script is EDITING_ROW_COUNT_JS:
             n = 1 if self.editing is not None else 0
             return {"ht": n, "rub": n}

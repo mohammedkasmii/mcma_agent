@@ -30,7 +30,20 @@ A **separate production adapter**, not a relaxation of the generic writer.
     and both report references, the two-ID open whose exact 302 is verified
     and never followed, the index page), then `verify_form()` on the live page
     once the page's own script has loaded the mission form;
-  - `detect_observed_workflow` and `require_workflow_agreement` (Mode Normal only);
+  - `detect_live_workflow` and `require_workflow_agreement` (Mode Normal only).
+    The live form (captured 2026-12-28) is decided by its single read-only
+    `input#modeReparation` reading `MODE NORMAL` (the same id is also on
+    several wrapper `div`s, so only the input counts, and exactly one must
+    exist). It must be confirmed by exactly one `table#RapportDetTable`,
+    `#MontantReparation`, `#MontantTVA` and `#MontantVetusteTotal`, and by
+    no Garage Conventionné blocks (`#DevisDetTable`, `#DevisDetTableVal`,
+    `#blocDevisValide`, `#DevisMontantTTC`). `#RapportDetTable` alone
+    decides nothing: the Garage Conventionné form has it too. Anything else
+    ends `IDENTITY_FAILED` before any save, with `WORKFLOW_NOT_MODE_NORMAL`
+    or `WORKFLOW_INDETERMINATE_<code>`. (The fourth live run stopped here:
+    the old detector expected the mock's `#tableRapportDet`.
+    `detect_observed_workflow` still serves the loopback-only generic writer
+    against that mock.)
   - the golden `ModeNormalLiveDriver` primitives from `9a2c57c`, in golden order
     (`#VehRepareI` → Ajouter → `#IdRubrique`/`#MontantHT`/`#Taxe` → column-7
     checkmark), with every primitive's result checked. The checkmark is
@@ -56,7 +69,10 @@ A **separate production adapter**, not a relaxation of the generic writer.
   `listeRapportDefDet` read, never by a rendered label. The final check
   requires exactly the rows this run created (`FINAL_ROW_ID_MISMATCH`),
   compares the saved HT, Taxe and TTC sums with the plan, then the portal's
-  own summary (twice).
+  own summary (twice). As captured, the page's `ChangeTvaRecup()` writes the
+  table totals after every save: Taxe to `#MontantTVA`, MontantTTC to
+  `#MontantReparation`. `#MontantTTC` is only the editing row's disabled
+  input, so it is never read as the summary.
 - `mcma/portal/canary_network.py` is the canary-only network policy:
   - The production entry point takes no host; it is pinned to
     `https://sinauto.mamda-mcma.ma`. (The isolated browser test alone reaches

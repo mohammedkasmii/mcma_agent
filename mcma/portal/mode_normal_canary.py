@@ -74,7 +74,12 @@ from mcma.portal.canary_network import ModeNormalCanaryNetworkPolicy, RowCreateE
 from mcma.portal.capabilities import LeaseHandle, portal_origin
 from mcma.portal.identity import ExpectedIdentity
 from mcma.portal.interception import hardened_context_options
-from mcma.portal.mission import detect_observed_workflow, require_workflow_agreement
+from mcma.portal.mission import (
+    WorkflowIndeterminate,
+    WorkflowMismatch,
+    detect_live_workflow,
+    require_workflow_agreement,
+)
 from mcma.portal.mode_normal_row_contracts import ROW_LABEL_KEYS
 from mcma.portal.mode_normal_live import (
     ID_RUBRIQUE_SELECTOR,
@@ -133,10 +138,14 @@ READ_EDITING_ROW_JS = """() => {
     const v = (sel) => { const el = document.querySelector(sel); return el ? el.value : null; };
     return {rubrique: v('#IdRubrique'), ht: v('#MontantHT'), taxe: v('#Taxe')};
 }"""
+# The live page's own summary (captured 2026-12-28): after every saved row
+# its ChangeTvaRecup() writes the table totals' Taxe to #MontantTVA and their
+# MontantTTC to #MontantReparation. (#MontantTTC is only the editing row's
+# disabled input; it does not exist once the rows are saved.)
 READ_TOTALS_JS = """() => {
     const read = (sel) => { const el = document.querySelector(sel);
         return el ? (el.value !== undefined ? el.value : el.textContent) : null; };
-    return {total_tva: read('#MontantTVA'), total_ttc: read('#MontantTTC')};
+    return {total_tva: read('#MontantTVA'), total_ttc: read('#MontantReparation')};
 }"""
 READ_FIELD_JS = "(sel) => { const el = document.querySelector(sel); return el ? el.value : null; }"
 FIELD_TAG_JS = "(sel) => { const el = document.querySelector(sel); return el ? el.tagName.toLowerCase() : null; }"
@@ -359,7 +368,15 @@ class _Run:
         tie-break, never a guess."""
         assert self.candidate is not None
         verify_form(form, self.candidate, self.expected_identity)
-        require_workflow_agreement(RepairWorkflow.MODE_NORMAL, await detect_observed_workflow(self.page))
+        # The live form's own read-only mode label, confirmed by its table
+        # and totals fields -- never one table id (both workflows share it).
+        try:
+            observed = await detect_live_workflow(self.page)
+            require_workflow_agreement(RepairWorkflow.MODE_NORMAL, observed)
+        except WorkflowIndeterminate as exc:
+            raise IdentityNotConfirmed(f"WORKFLOW_INDETERMINATE_{exc.reason}") from None
+        except WorkflowMismatch:
+            raise IdentityNotConfirmed("WORKFLOW_NOT_MODE_NORMAL") from None
 
     async def recheck_identity(self) -> None:
         try:

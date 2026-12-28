@@ -132,25 +132,42 @@ PAGE_JS = r"""
       tb.appendChild(tr);
     });
   }
-  function loadTable() {
+  function loadTable(then) {
     xhr('POST', G + 'listeRapportDefDet', 'IdMission=' + encodeURIComponent(M), function (s, t) {
-      if (s === 200) { DATA = JSON.parse(t).aaData; render(); }
+      if (s === 200) { DATA = JSON.parse(t).aaData; render(); if (then) then(); }
     });
+  }
+  function num(v) { return parseFloat(v === null || v === undefined || v === '' ? 0 : v); }
+  function totaux() {
+    var t = {Taxe: 0, MontantTTC: 0, MontantVetuste: 0};
+    DATA.forEach(function (r) { for (var f in t) t[f] = t[f] + num(r[f]); });
+    return t;
+  }
+  // The live summary: the table totals' Taxe and MontantTTC, as numbers.
+  function ChangeTvaRecup() {
+    var t = totaux(), bias = num(document.getElementById('MontantReparation').getAttribute('data-bias'));
+    document.getElementById('MontantVetusteTotal').value = t.MontantVetuste;
+    document.getElementById('MontantTVA').value = t.Taxe;
+    document.getElementById('MontantReparation').value = t.MontantTTC + bias;
   }
   function saveRow(tr) {
     // The captured createRapportDefDet: eleven fields, IdRapportDefDet empty.
     var rub = tr.querySelector('#IdRubrique');
     if (!rub) return;
+    // As live: MontantTTC is the editing row's disabled input, which the
+    // page's own CalculerMontantTTC() fills on keyup.
     var ht = tr.querySelector('#MontantHT').value, taxe = tr.querySelector('#Taxe').value;
-    var ttc = (parseFloat(ht || '0') + parseFloat(taxe || '0')).toFixed(2);
+    var ttc = tr.querySelector('#MontantTTC').value;
     var label = rub.options[rub.selectedIndex] ? rub.options[rub.selectedIndex].text : '';
     var fields = [['IdRapportDefDet', ''], ['LibRubrique', label], ['IdRubrique', rub.value], ['MontantHT', ht],
-                  ['Taxe', taxe], ['MontantTTC', ttc], ['TauxVetuste', ''], ['MontantVetuste', ''],
+                  ['Taxe', taxe], ['MontantTTC', ttc], ['TauxVetuste', tr.querySelector('#TauxVetuste').value],
+                  ['MontantVetuste', tr.querySelector('#MontantVetuste').value],
                   ['edit', ''], ['delete', ''], ['IdMission', M]];
     var body = fields.map(function (f) { return f[0] + '=' + encodeURIComponent(f[1]); }).join('&');
     tr.innerHTML = '<td>...</td><td></td><td></td><td></td><td></td><td></td><td></td>';
     xhr('POST', G + 'createRapportDefDet', body, function (s, t) {
-      if (s === 200 && JSON.parse(t).statut === 'success') loadTable();
+      // As live: onSave reloads the table, onAfterSave runs ChangeTvaRecup().
+      if (s === 200 && JSON.parse(t).statut === 'success') loadTable(ChangeTvaRecup);
     });
   }
   function addRow() {
@@ -165,8 +182,13 @@ PAGE_JS = r"""
       });
       var tr = document.createElement('tr');
       tr.innerHTML = '<td><select id="IdRubrique">' + opts + '</select></td><td><input id="MontantHT"></td>' +
-        '<td><input id="Taxe"></td><td></td><td></td><td></td><td><a href="#" class="save">OK</a></td>';
+        '<td><input id="Taxe"></td><td><input id="MontantTTC"></td><td><input id="TauxVetuste"></td>' +
+        '<td><input id="MontantVetuste"></td><td><a href="#" class="save">OK</a></td>';
       tr.querySelector('a.save').addEventListener('click', function (e) { e.preventDefault(); saveRow(tr); });
+      // the live onBeginEdit
+      tr.querySelector('#MontantHT').addEventListener('keyup', function () { window.CalculerMontantTTC(); });
+      tr.querySelector('#Taxe').addEventListener('keyup', function () { window.CalculerMontantTTC(); });
+      tr.querySelector('#MontantTTC').disabled = true;
       var tb = document.querySelector('#RapportDetTable tbody');
       tb.insertBefore(tr, tb.firstChild);
     });
@@ -174,12 +196,12 @@ PAGE_JS = r"""
   window.CalculerMontantDommage = function () {};
   window.CalculerMntArrete = function () {};
   window.CalculerMontantVetuste = function () {};
+  window.CalculerMontantCharge = function () {};
+  // The live definition: the editing row only (a no-op once it is saved).
   window.CalculerMontantTTC = function () {
-    var ht = 0, tva = 0;
-    DATA.forEach(function (r) { ht += parseFloat(r.MontantHT); tva += parseFloat(r.Taxe); });
-    document.getElementById('MontantReparation').value = ht.toFixed(2);
-    document.getElementById('MontantTVA').value = tva.toFixed(2);
-    document.getElementById('MontantTTC').value = (ht + tva).toFixed(2);
+    var ttc = document.getElementById('MontantTTC');
+    if (!ttc) return;
+    ttc.value = num(document.getElementById('MontantHT').value) + num(document.getElementById('Taxe').value);
   };
   function background(then) {
     // The live index's own initialization requests, all settled (answered
@@ -207,11 +229,12 @@ PAGE_JS = r"""
     background(function () { xhr('POST', G + 'getMission/idMission/' + encodeURIComponent(M), null, function (s, t) {
       if (s !== 200) return;
       document.getElementById('mission').innerHTML = t;
+      var table = document.getElementById('RapportDetTable');
       document.getElementById('VehRepareI').addEventListener('change', function () {
-        document.getElementById('tableRapportDet').style.display = this.checked ? '' : 'none';
+        if (table) table.parentNode.style.display = this.checked ? '' : 'none';
       });
       document.querySelector('a.btn-success').addEventListener('click', function (e) { e.preventDefault(); addRow(); });
-      loadTable();
+      if (table) loadTable();
     });
     });
   });
@@ -241,21 +264,51 @@ SEARCH_PAGE_HTML = f"""<!doctype html><html><head>
 <body><img src="{SEARCH_PAGE_IMAGE}"><table id="listeMissions"></table></body></html>"""
 
 
-def _fragment(values: dict) -> str:
+_MODE_INPUT = ('<input type="text" id="modeReparation" value="{label}" '
+               'class="span12 form-control margin-bottom-0 padding-bottom-0 text-primary underline" readonly>')
+_MONEY = "span12 form-control no-margin-bottom padding-bottom-0 margin-bottom-0 text-right input-mask-money"
+_REPAIR_TABLE = ('<div style="display:none"><table id="RapportDetTable" class="dataTable">'
+                 '<thead><tr><th>Rubrique</th><th>HT</th><th>Taxe</th><th>TTC</th><th>Taux</th><th>Vet</th>'
+                 '<th></th></tr></thead><tbody></tbody></table></div>')
+# Garage Conventionne only (sinauto.mamda-mcma.ma.har): the garage's devis
+# table, the validated devis block and its own totals.
+_GC_BLOCKS = ('<table id="DevisDetTable"><tbody></tbody></table>'
+              '<fieldset id="blocDevisValide"><table id="DevisDetTableVal"><tbody></tbody></table></fieldset>'
+              f'<input type="text" id="DevisMontantTTC" class="{_MONEY}" readonly>')
+# The mission form's workflow markup, as captured 2026-12-28 (structure
+# only). Each variant other than "normal" must cause zero saves.
+MARKUPS = {
+    "normal": {"labels": ["MODE NORMAL"], "divs": 2, "table": True, "gc": False},
+    "gc": {"labels": ["GARAGE CONVENTIONN\u00c9"], "divs": 9, "table": True, "gc": True},
+    "normal-label-on-gc-form": {"labels": ["MODE NORMAL"], "divs": 9, "table": True, "gc": True},
+    "table-only": {"labels": [], "divs": 2, "table": True, "gc": False},
+    "two-labels": {"labels": ["MODE NORMAL", "MODE NORMAL"], "divs": 2, "table": True, "gc": False},
+}
+
+
+def _fragment(values: dict, markup: str = "normal", summary_bias: str = "0") -> str:
     v = {k: html.escape(str(x), quote=True) for k, x in values.items()}
+    m = MARKUPS[markup]
     return (
         f'<input id="IdSinistre__I" value="{v["id_sinistre"]}">'
         f'<input id="IdMission" type="hidden" value="{v["id_mission"]}">'
         f'<input id="ReferenceMission__S" value="{v["reference_mission"]}">'
         f'<input id="MatriculeVeh" value="{v["matricule"]}">'
         '<input id="ReferenceDossier" value="">'
-        '<label><input type="checkbox" id="VehRepareI"> Vehicule repare</label>'
-        '<input id="Kilometrage" value=""><input id="MontantReparation" readonly>'
-        '<input id="MontantTVA" readonly><input id="MontantTTC" readonly>'
-        '<a href="#" class="btn btn-success">Ajouter +</a>'
-        '<div id="tableRapportDet" style="display:none"><table id="RapportDetTable" class="dataTable">'
-        '<thead><tr><th>Rubrique</th><th>HT</th><th>Taxe</th><th>TTC</th><th>Taux</th><th>Vet</th><th></th></tr>'
-        '</thead><tbody></tbody></table></div>'
+        # the live form repeats id="modeReparation" on form-group wrappers
+        + "".join(_MODE_INPUT.format(label=html.escape(label)) for label in m["labels"])
+        + '<div class="form-group" id="modeReparation"></div>' * m["divs"]
+        + '<label><input type="checkbox" id="VehRepareI"> Vehicule repare</label>'
+        '<input id="Kilometrage" value="">'
+        + (_GC_BLOCKS if m["gc"] else "")
+        + '<a href="#" class="btn btn-success">Ajouter +</a>'
+        + (_REPAIR_TABLE if m["table"] else "")
+        # the summary the page fills after each saved row (no summary #MontantTTC exists)
+        + f'<input type="text" id="MontantReparation" name="MontantReparation__M" class="{_MONEY}" '
+        f'onkeyup="CalculerMontantCharge();" data-bias="{html.escape(summary_bias)}" readonly>'
+        f'<input type="text" id="MontantTVA" name="MontantTVA__M" class="{_MONEY}" readonly>'
+        f'<input type="text" id="MontantVetusteTotal" name="MontantVetuste__M" class="{_MONEY}" '
+        'onkeyup="CalculerMontantCharge();" readonly>'
     )
 
 
@@ -315,6 +368,8 @@ class _Portal(_Server):
         self.create_reply: dict = {}
         self.create_bodies: list = []
         self.open_at_review: list = []
+        self.markup = "normal"
+        self.summary_bias = "0"
         self._next = 6100900
 
     def writes(self) -> list:
@@ -358,7 +413,7 @@ class _Portal(_Server):
         if (method, path) == ("POST", FORM):
             if not xrw or body:
                 return 400, {}, "bad form load"
-            return 200, html_ct, _fragment(self.form)
+            return 200, html_ct, _fragment(self.form, self.markup, self.summary_bias)
         if (method, path) == ("POST", ROWS):
             if dict(parse_qsl(body)) != {"IdMission": ID_MISSION}:
                 return 400, {}, "bad rows read"
@@ -488,7 +543,10 @@ def test_the_complete_fill_is_verified_and_stops_at_review_with_zero_final_actio
     # option.text drops the portal label's trailing space; the policy compares normalized labels
     assert [r["LibRubrique"].strip() for r in portal.saved] == [LABELS[r].strip() for r, _, _ in PLAN]
     assert sum(Decimal(r["MontantTTC"]) for r in portal.saved) == Decimal("2856.00")
-    assert [dict(parse_qsl(b, keep_blank_values=True))["IdMission"] for b in portal.create_bodies] == [ID_MISSION] * 3
+    sent = [dict(parse_qsl(b, keep_blank_values=True)) for b in portal.create_bodies]
+    assert [b["IdMission"] for b in sent] == [ID_MISSION] * 3
+    # MontantTTC as the live page computes it: its own CalculerMontantTTC() on keyup, a plain number
+    assert [b["MontantTTC"] for b in sent] == ["1200", "1080", "576"]
     assert portal.unexpected() == []  # zero final-action, edit or delete requests
     # the DRY_RUN lookup, step for step, before the mission page
     assert _paths(portal)[:4] == [("GET", SEARCH_PAGE), ("POST", SEARCH), ("GET", OPEN), ("GET", INDEX)]
@@ -580,6 +638,43 @@ def test_a_wrong_or_ambiguous_mission_causes_zero_writes(configure, reason):
     assert portal.unexpected() == []
     if reason in ("AMBIGUOUS_CANDIDATES", "NO_MATCHING_CANDIDATE"):
         assert _paths(portal) == [("GET", SEARCH_PAGE), ("POST", SEARCH)]  # no mission was ever opened
+
+
+@pytest.mark.parametrize("markup,reason", [
+    ("gc", "WORKFLOW_NOT_MODE_NORMAL"),
+    ("normal-label-on-gc-form", "WORKFLOW_INDETERMINATE_CONFLICTING_MARKERS"),
+    ("table-only", "WORKFLOW_INDETERMINATE_MODE_FIELD_COUNT"),
+    ("two-labels", "WORKFLOW_INDETERMINATE_MODE_FIELD_COUNT"),
+])
+def test_a_mismatched_or_ambiguous_workflow_causes_zero_saves(markup, reason):
+    """The real form markup in real Chromium: the verified mission, but a
+    form that is not plainly Mode Normal. #RapportDetTable is on every
+    variant (the Garage Conventionne form has it too), so the table alone
+    never lets the fill start."""
+    with _Portal() as portal:
+        portal.markup = markup
+        outcome, evidence, _ = _canary(portal)
+    assert outcome == "IDENTITY_FAILED", _why(evidence, portal)
+    assert evidence["reason"] == reason, _why(evidence, portal)
+    assert evidence["rows_written"] == 0
+    assert portal.writes() == [] and portal.create_bodies == []
+    assert ("POST", DROPDOWN) not in _paths(portal)
+    assert not [r for r in evidence["records"] if r["reason"] in ("ROW_CREATE", "RUBRIQUE_LIST_READ")]
+    assert portal.unexpected() == []
+    assert ("POST", FORM) in _paths(portal)  # the form was loaded and read; the workflow check refused it
+
+
+def test_the_summary_is_read_where_the_live_page_writes_it():
+    """The live page writes the rows' TTC total to #MontantReparation (no
+    summary #MontantTTC exists). A summary that disagrees with the plan
+    stops the run after the saves -- never READY_FOR_HUMAN_REVIEW."""
+    with _Portal() as portal:
+        portal.summary_bias = "10"
+        outcome, evidence, _ = _canary(portal)
+    assert outcome == "WRITE_ABORTED", _why(evidence, portal)
+    assert evidence["reason"] == "SUMMARY_TTC_MISMATCH", _why(evidence, portal)
+    assert portal.open_at_review == []
+    assert portal.unexpected() == []
 
 
 def test_an_unexpected_open_redirect_reaches_no_destination_and_writes_nothing():
