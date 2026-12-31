@@ -15,8 +15,12 @@ import dataclasses
 import hashlib
 import json
 from dataclasses import dataclass
+from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
+from functools import lru_cache
+from importlib import resources
+from zoneinfo import ZoneInfo
 from typing import Optional, Sequence, Tuple
 
 from mcma.core.money import Money
@@ -42,11 +46,8 @@ from mcma.domain.values import (
 # ---------------------------------------------------------------------------
 # Non-table header fields (correction batch, section J) -- evidence matrix
 # ---------------------------------------------------------------------------
-# docs/recovery/PORTAL_CONTRACT.md §5 lists TEN recovered selectors. Of
-# those, only the five below have BOTH a confirmed, unambiguous single-
-# valued JSON source AND no evidence of being portal-computed --
-# implemented here as FormFieldIntent. The remaining five are deliberately
-# NOT implemented (never guessed):
+# The original fields below come from docs/recovery/PORTAL_CONTRACT.md §5.
+# Several other controls from that contract are deliberately not written:
 #   - MontantReparation / MontantTVA / MontantTTC: recovered baseline
 #     mapper/wexia_mapper.py writes these, but browser/form_filler.py
 #     calls trigger_mcma_calculations() immediately after filling text
@@ -71,13 +72,17 @@ from mcma.domain.values import (
 #   PartResponsabilite     <- dossier.responsibility_rate, else assureur.responsibility_rate;
 #                             constrained to {0, 50, 100} -- NeedsReview otherwise, never guessed (:454-459)
 #   ObservationMission     <- observations_expert.texte, else dossier.expert_observations (:442-445)
-# All five are shared header fields present on every mission regardless
-# of workflow (PORTAL_CONTRACT.md §4-5) -- FormFieldIntent.applicable_
-# workflows lists both for all five today.
+# The fields above apply to both workflows. The December 31 Mode Normal
+# form confirms four additional controls: ReferenceDossier uses Wexia's
+# internal claim_number, DateMECVeh uses first_registration_date, and the
+# two quote dates use the quote linked to the selected estimate or its parent:
+# DateDevis its exported date as is, DateValDevis the calendar date of its
+# Wexia approval timestamp in Africa/Casablanca (zone rules from the locked
+# tzdata package, so central and the runner always agree).
 
 _VALID_RESPONSIBILITY_RATES = frozenset({"0", "50", "100"})
 
-BUILDER_VERSION = "inc05-4"
+BUILDER_VERSION = "inc05-5"
 
 _CENT = Decimal("0.01")
 
@@ -241,6 +246,8 @@ def compute_input_hash(typed_input) -> str:
         for key in ("lignes_pieces", "lignes_mo"):
             lines = chiffrage.get(key) or []
             chiffrage[key] = sorted(lines, key=lambda l: _canonical_json(_canonicalize(l)))
+    if "devis" in dumped:
+        dumped["devis"] = sorted(dumped["devis"], key=_canonical_json)
     return _sha256(_canonical_json(_canonicalize(dumped)))
 
 
@@ -400,13 +407,80 @@ def _select_chiffrage(chiffrages):
 _BOTH_WORKFLOWS: Tuple[RepairWorkflow, ...] = (RepairWorkflow.MODE_NORMAL, RepairWorkflow.GARAGE_CONVENTIONNE)
 
 
-def _build_form_field_intents(typed_input, chiffrage) -> Tuple[Tuple[FormFieldIntent, ...], list]:
-    """Correction batch (section J) -- see the module-level evidence-matrix
-    comment above BUILDER_VERSION for exactly why each of these five (and
-    only these five) is implemented. Returns (intents, extra_needs_review)
-    -- PartResponsabilite present but outside {0, 50, 100} becomes a
-    NeedsReview entry (never guessed, never a hard PlanBuildError: the
-    rest of the plan can still be produced/reviewed as normal)."""
+CASABLANCA = "Africa/Casablanca"
+
+
+@lru_cache(maxsize=1)
+def _casablanca() -> ZoneInfo:
+    """Always from the locked tzdata package, never the host's zone
+    database: central (Linux) and the runner (Windows, which has none) must
+    compute the same plan hash."""
+    try:
+        with resources.files("tzdata.zoneinfo").joinpath("Africa", "Casablanca").open("rb") as data:
+            return ZoneInfo.from_file(data, key=CASABLANCA)
+    except (ImportError, OSError, ValueError) as exc:
+        raise PlanBuildError("Africa/Casablanca time-zone data (tzdata) unavailable -- fail closed") from exc
+
+
+def _portal_date(value: Optional[str], *, timestamp: bool = False) -> Optional[str]:
+    """DD/MM/YYYY. A date-only value is kept exactly as exported. A
+    timestamp is an instant: its calendar date is taken in Casablanca; one
+    without an offset cannot be placed and yields nothing."""
+    if not value:
+        return None
+    try:
+        if timestamp:
+            moment = datetime.fromisoformat(value)
+            if moment.utcoffset() is None:
+                return None
+            parsed = moment.astimezone(_casablanca()).date()
+        else:
+            parsed = date.fromisoformat(value)
+    except ValueError:
+        return None
+    return f"{parsed.day:02d}/{parsed.month:02d}/{parsed.year:04d}"
+
+
+def _estimate_lineage(chiffrage, chiffrages):
+    """Follow the chosen estimate's explicit ancestry, including invoice revisions."""
+    visited = {chiffrage.id}
+    while True:
+        yield chiffrage
+        parent_id = chiffrage.parent_estimate_id
+        if not parent_id or parent_id in visited:
+            return
+        visited.add(parent_id)
+        parents = [estimate for estimate in chiffrages if estimate.id == parent_id]
+        if len(parents) != 1:
+            return
+        chiffrage = parents[0]
+
+
+def _mode_normal_header_fields(typed_input, chiffrage) -> Tuple[FormFieldIntent, ...]:
+    dossier = typed_input.dossier
+    values = {
+        FormFieldSelector.REFERENCE_DOSSIER: (dossier.claim_number or "").strip(),
+        FormFieldSelector.DATE_MEC_VEH: _portal_date(
+            typed_input.vehicule.first_registration_date or dossier.first_registration_date
+        ),
+    }
+    linked_estimates = [estimate for estimate in _estimate_lineage(chiffrage, typed_input.chiffrages) if estimate.source_quote_id]
+    if linked_estimates:
+        quote_id = linked_estimates[0].source_quote_id
+        quotes = [quote for quote in typed_input.devis if quote.id == quote_id]
+        if len(quotes) == 1 and not quotes[0].archived_at:
+            values[FormFieldSelector.DATE_DEVIS] = _portal_date(quotes[0].quote_date)
+            approved_quote = next((estimate for estimate in linked_estimates
+                                   if estimate.source_quote_id == quote_id
+                                   and normalize_text(estimate.source_type) == "quote"
+                                   and normalize_text(estimate.status) == "approved"), None)
+            if approved_quote is not None:
+                values[FormFieldSelector.DATE_VALIDATION_DEVIS] = _portal_date(approved_quote.approved_at, timestamp=True)
+    return tuple(FormFieldIntent(selector, value, (RepairWorkflow.MODE_NORMAL,)) for selector, value in values.items() if value)
+
+
+def _build_form_field_intents(typed_input, chiffrage, workflow: RepairWorkflow) -> Tuple[Tuple[FormFieldIntent, ...], list]:
+    """Build header intents from explicit export values."""
     intents: list = []
     extra_reviews: list = []
     dossier = typed_input.dossier
@@ -443,6 +517,9 @@ def _build_form_field_intents(typed_input, chiffrage) -> Tuple[Tuple[FormFieldIn
     obs_text = typed_input.observations_expert.texte or dossier.expert_observations
     if obs_text:
         intents.append(FormFieldIntent(FormFieldSelector.OBSERVATION_MISSION, str(obs_text), _BOTH_WORKFLOWS))
+
+    if workflow is RepairWorkflow.MODE_NORMAL:
+        intents.extend(_mode_normal_header_fields(typed_input, chiffrage))
 
     return tuple(intents), extra_reviews
 
@@ -591,7 +668,7 @@ def _build_plan_core(typed_input, expected_workflow: RepairWorkflow) -> Proposed
     reviews: list = []
     seen_pointers: dict = {}
 
-    form_field_intents, form_field_reviews = _build_form_field_intents(typed_input, chiffrage)
+    form_field_intents, form_field_reviews = _build_form_field_intents(typed_input, chiffrage, expected_workflow)
     reviews.extend(form_field_reviews)
 
     def _add(rubrique: RubriqueId, ht: Money, vetuste: Money, pointer: str):

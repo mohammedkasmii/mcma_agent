@@ -74,6 +74,25 @@ A **separate production adapter**, not a relaxation of the generic writer.
   table totals after every save: Taxe to `#MontantTVA`, MontantTTC to
   `#MontantReparation`. `#MontantTTC` is only the editing row's disabled
   input, so it is never read as the summary.
+- Header fields from the plan, each filled then read back exactly:
+  | SinAuto field | Form name | Wexia source |
+  |---|---|---|
+  | Ref. Dossier | `ReferenceDossier__S` | `dossier.claim_number` (Wexia's internal number, trimmed) |
+  | Date MEC | `DateMECVeh__DA` | `vehicule.first_registration_date`, else `dossier.first_registration_date` |
+  | Date Devis | `DateDevis__DA` | `extracted_data.date_devis` of the quote linked to the selected estimate or its parents (`source_quote_id`), if that quote is not archived |
+  | Date Validation devis | `DateValDevis__DA` | `approved_at` of that quote's approved quote estimate, converted to `Africa/Casablanca` before taking the calendar date (rules from the locked `tzdata` package; a timestamp without an offset writes nothing) |
+  | Kilométrage | `Kilometrage__I` | `vehicule.mileage_km`, else `dossier.mileage_km` (unchanged) |
+  | Nbre jour Immobilisation | `NbreJourImmobilisation__I` | selected estimate's `estimated_days`, only when > 0 (unchanged) |
+
+  Dates are written `DD/MM/YYYY`; date-only Wexia fields are kept exactly
+  as exported, never shifted. The four new fields are Mode Normal only;
+  each must be a single enabled, editable text input of `#formExpertMission`
+  with its captured name, checked before the first row is saved
+  (`FIELD_NOT_EDITABLE` otherwise). A missing or unlinked source writes
+  nothing. Date RDV and Date Fin Travaux have no Wexia source and are left
+  to the employee. Live, `DateMECVeh` carries SinAuto's
+  `$('.input-mask-date').mask('99/99/9999')` (jquery.maskedinput 1.4.1);
+  the isolated Chromium test runs that same library.
 - PartResponsabilite: on the live form it is a select of 0 % / 50 % / 100 %
   that SinAuto renders disabled. It is read after the identity and
   workflow checks, before the first click of the fill (even `#VehRepareI`):

@@ -19,6 +19,7 @@ dependencies = [
     "sse-starlette==3.4.8",
     "argon2-cffi==25.1.0",
     "cryptography==50.0.1",
+    "tzdata==2026.6",
 ]
 
 [dependency-groups]

@@ -8,9 +8,9 @@ mcma.planning (which consumes this model structurally, without importing it).
 """
 
 from decimal import Decimal, InvalidOperation
-from typing import Any, List, Optional
+from typing import Annotated, Any, List, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AliasChoices, AliasPath, BaseModel, BeforeValidator, ConfigDict, Field, field_validator
 
 from mcma.domain.enums import LabourFamily
 from mcma.domain.normalize import normalize_text
@@ -48,6 +48,13 @@ def _null_to_empty_string(v):
     dossier's content) -- the redacted validation-error report that
     surfaced it named only the field PATH and error TYPE, never a value."""
     return "" if v is None else v
+
+
+def _optional_export_text(value: Any) -> Optional[str]:
+    return (value.strip() or None) if isinstance(value, str) else None
+
+
+_OptionalExportText = Annotated[Optional[str], BeforeValidator(_optional_export_text)]
 
 
 class WexiaPieceLine(_Base):
@@ -113,6 +120,10 @@ class WexiaChiffrage(_Base):
     is_final: Optional[bool] = None
     scenario_type: Optional[str] = None
     estimated_days: Optional[int] = None
+    source_type: _OptionalExportText = None
+    source_quote_id: _OptionalExportText = None
+    parent_estimate_id: _OptionalExportText = None
+    approved_at: _OptionalExportText = None
     total_cost: Optional[Decimal] = None
     tax_amount: Optional[Decimal] = None
     final_cost: Optional[Decimal] = None
@@ -153,6 +164,7 @@ class WexiaDossier(_Base):
     mission_type: Optional[str] = None
     repair_mode: Optional[str] = None
     incident_description: Optional[str] = None
+    first_registration_date: _OptionalExportText = None
     # None = marker absent from the payload; the builder fails closed on it
     # (G1 review H4 — the exclusion flag must never default to permissive).
     is_reform: Optional[bool] = None
@@ -170,6 +182,15 @@ class WexiaVehicule(_Base):
     license_plate: Optional[str] = None
     mileage_km: Optional[int] = None
     market_value: Optional[int] = None
+    first_registration_date: _OptionalExportText = None
+
+
+class WexiaQuote(_Base):
+    id: _OptionalExportText = None
+    archived_at: _OptionalExportText = None
+    quote_date: _OptionalExportText = Field(
+        default=None, validation_alias=AliasChoices(AliasPath("extracted_data", "date_devis"), "quote_date")
+    )
 
 
 class WexiaObservationsExpert(_Base):
@@ -224,8 +245,15 @@ class WexiaInput(_Base):
     dossier: WexiaDossier = Field(default_factory=WexiaDossier)
     vehicule: WexiaVehicule = Field(default_factory=WexiaVehicule)
     chiffrages: List[WexiaChiffrage] = Field(default_factory=list)
+    devis: List[WexiaQuote] = Field(default_factory=list)
     observations_expert: WexiaObservationsExpert = Field(default_factory=WexiaObservationsExpert)
     assureur: WexiaAssureur = Field(default_factory=WexiaAssureur)
+
+    @field_validator("devis", mode="before")
+    @classmethod
+    def _quote_records(cls, value):
+        # Quote dates are optional metadata in existing exports.
+        return [entry for entry in value if isinstance(entry, (dict, WexiaQuote))] if isinstance(value, list) else []
 
     @property
     def registration_raw(self) -> Optional[str]:

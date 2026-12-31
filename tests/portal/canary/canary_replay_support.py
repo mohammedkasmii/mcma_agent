@@ -29,6 +29,7 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit
 from mcma.portal.mission import LIVE_WORKFLOW_JS
 from mcma.portal.mode_normal_canary import (
     EDITING_ROW_COUNT_JS,
+    EDITABLE_HEADER_INPUT_JS,
     FIELD_TAG_JS,
     NATIVE_RECALCULATION_JS,
     PROBE_CALCULATIONS_JS,
@@ -244,6 +245,7 @@ class FakePage:
         self.dom_form: Any = None
         self.editing: Any = None
         self.fields: dict = {}
+        self.locked_header_inputs: set[str] = set()
         self.workflow = copy.deepcopy(LIVE_NORMAL_FORM)
         self.form_loads_by_script = True
         self.extra_index_xhr = False
@@ -386,6 +388,8 @@ class FakePage:
             return {"mutuelle": f"{ttc:f}", "societaire": "0", "remise": ".0000", "reparation": f"{ttc:f}"}
         if script is FIELD_TAG_JS:
             return "input"
+        if script is EDITABLE_HEADER_INPUT_JS:
+            return arg[0] not in self.locked_header_inputs
         if script is READ_FIELD_JS:
             return self.fields.get(arg)
         if isinstance(script, str) and script.startswith("() => document.querySelectorAll('#"):

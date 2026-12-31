@@ -227,6 +227,15 @@ def test_approved_header_fields_are_filled_and_read_back():
     assert ("fill", "#Kilometrage", "85000") in harness.page.calls
 
 
+def test_locked_quote_date_stops_before_any_rubrique_save():
+    field = FormFieldIntent(FormFieldSelector.DATE_DEVIS, "09/12/2026", (RepairWorkflow.MODE_NORMAL,))
+    harness = replay.Harness(lambda page: page.locked_header_inputs.add("#DateDevis"))
+    outcome, _, evidence = _run(harness, writer_plan=_writer_plan(form_fields=(field,)))
+    assert outcome == "WRITE_ABORTED"
+    assert evidence[-1]["reason"] == "FIELD_NOT_EDITABLE"
+    assert harness.portal.writes() == []
+
+
 # --------------------------------------------------------------------- #
 # A wrong, ambiguous or unconfirmed mission: IDENTITY_FAILED, zero writes
 # --------------------------------------------------------------------- #

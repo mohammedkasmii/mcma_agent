@@ -200,6 +200,19 @@ CHARGE_TOLERANCE = Decimal("0.01")
 _JS_AMOUNT = re.compile(r"[0-9]+(\.[0-9]*)?|\.[0-9]+")
 READ_FIELD_JS = "(sel) => { const el = document.querySelector(sel); return el ? el.value : null; }"
 FIELD_TAG_JS = "(sel) => { const el = document.querySelector(sel); return el ? el.tagName.toLowerCase() : null; }"
+_MISSION_HEADER_INPUTS = {
+    FormFieldSelector.REFERENCE_DOSSIER: "ReferenceDossier__S",
+    FormFieldSelector.DATE_MEC_VEH: "DateMECVeh__DA",
+    FormFieldSelector.DATE_DEVIS: "DateDevis__DA",
+    FormFieldSelector.DATE_VALIDATION_DEVIS: "DateValDevis__DA",
+}
+EDITABLE_HEADER_INPUT_JS = """([selector, name]) => {
+    const matches = document.querySelectorAll(selector);
+    if (matches.length !== 1) return false;
+    const input = matches[0];
+    return input instanceof HTMLInputElement && input.type === 'text' && input.name === name &&
+           input.form?.id === 'formExpertMission' && !input.matches(':disabled') && !input.readOnly;
+}"""
 
 OnReadyForReview = Callable[[], Awaitable[None]]
 OnPhase = Callable[[str], None]
@@ -685,11 +698,23 @@ class _Run:
             return tuple(self.plan.form_field_intents)
         return tuple(i for i in self.plan.form_field_intents if i.selector is not FormFieldSelector.PART_RESPONSABILITE)
 
+    async def require_editable_header_input(self, selector: FormFieldSelector) -> None:
+        name = _MISSION_HEADER_INPUTS.get(selector)
+        if name is not None:
+            editable = await self.evaluate(EDITABLE_HEADER_INPUT_JS, [f"#{selector.value}", name], reason="FIELD_UNREADABLE")
+            if editable is not True:
+                raise CanaryAbort("FIELD_NOT_EDITABLE")
+
+    async def check_header_inputs(self) -> None:
+        for intent in self._fields_to_fill():
+            await self.require_editable_header_input(intent.selector)
+
     async def fill_and_verify_fields(self) -> None:
         for intent in self._fields_to_fill():
             selector = f"#{intent.selector.value}"
             await self.lease()
             self.guard()
+            await self.require_editable_header_input(intent.selector)
             count = await self.evaluate(f"() => document.querySelectorAll('{selector}').length", reason="FIELD_UNREADABLE")
             if count != 1:
                 raise CanaryAbort("FIELD_NOT_UNIQUE")
@@ -707,7 +732,7 @@ class _Run:
             observed = await self.evaluate(READ_FIELD_JS, selector, reason="FIELD_UNREADABLE")
             if observed == intent.value:
                 continue
-            expected_amount = parse_portal_amount(intent.value)
+            expected_amount = None if intent.selector in _MISSION_HEADER_INPUTS else parse_portal_amount(intent.value)
             if expected_amount is None or not _amount_equal(observed, expected_amount):
                 raise CanaryAbort("FIELD_READBACK_MISMATCH")
 
@@ -968,6 +993,7 @@ async def _run_canary(
             # -- 2. rows, golden sequence, exact read-back by IdRubrique --
             on_phase(PHASE_WRITING)
             await run.require_empty_table()
+            await run.check_header_inputs()
             for index, intent in enumerate(writer_plan.row_intents):
                 await run.write_row(index, intent)
             # -- 3. approved header fields --

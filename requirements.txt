@@ -8,3 +8,4 @@ httpx
 pytest
 sse-starlette
 argon2-cffi
+tzdata==2026.6

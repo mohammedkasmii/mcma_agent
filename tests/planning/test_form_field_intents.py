@@ -85,6 +85,150 @@ def test_nbre_jour_immobilisation_only_when_positive():
     assert matches[0].value == "5"
 
 
+@pytest.mark.parametrize("invoice_quote_link", [None, "DOC-1"])
+def test_mode_normal_header_uses_wexia_reference_and_the_linked_quotes_dates(invoice_quote_link):
+    raw = _base_input(
+        dossier={"claim_number": "ES00042", "first_registration_date": "2014-01-01"},
+        vehicule={"first_registration_date": "2015-02-03"},
+        chiffrage={"source_type": "invoice", "source_quote_id": invoice_quote_link,
+                   "parent_estimate_id": "REV-1", "approved_at": "2026-12-29T12:00:00Z"},
+    )
+    raw["chiffrages"].extend([
+        {"id": "REV-1", "parent_estimate_id": "QUOTE-1"},
+        {"id": "QUOTE-1", "source_type": "quote", "source_quote_id": "DOC-1", "status": "approved",
+         "approved_at": "2026-12-10T10:30:00+00:00"},
+    ])
+    raw["devis"] = [
+        {"id": "DOC-2", "extracted_data": {"date_devis": "2026-12-20"}},
+        {"id": "DOC-1", "extracted_data": {"date_devis": "2026-12-09"}},
+    ]
+    fields = _build(raw).form_field_intents
+    assert {intent.selector.value: intent.value for intent in fields} == {
+        "ReferenceDossier": "ES00042", "DateMECVeh": "03/02/2015",
+        "DateDevis": "09/12/2026", "DateValDevis": "10/12/2026",
+    }
+    assert all(intent.applicable_workflows == (RepairWorkflow.MODE_NORMAL,) for intent in fields)
+
+
+def test_a_final_invoice_takes_its_dates_from_its_own_quote_not_from_other_approved_quotes():
+    """The shape of a real Mode Normal export (synthetic values): a final
+    invoice, revised from a draft invoice, revised from the approved quote
+    estimate of the one live quote; two earlier approved quote estimates
+    point to archived quotes; every estimate has 0 immobilisation days; no
+    Date RDV or Date Fin Travaux anywhere."""
+    raw = _base_input(
+        dossier={"claim_number": " ES01234 ", "reference_number": "REF-OTHER", "first_registration_date": "2018-04-05",
+                 "mileage_km": 99999},
+        vehicule={"first_registration_date": "2018-04-05", "mileage_km": 123456},
+        chiffrage={"source_type": "invoice", "parent_estimate_id": "INV-DRAFT", "estimated_days": 0,
+                   "approved_at": "2026-12-30T09:00:00+00:00"},
+    )
+    raw["chiffrages"].extend([
+        {"id": "Q-OLD-1", "source_type": "quote", "source_quote_id": "DOC-OLD-1", "status": "draft", "estimated_days": 0},
+        {"id": "Q-OLD-2", "source_type": "quote", "source_quote_id": "DOC-OLD-2", "status": "approved",
+         "approved_at": "2026-11-02T08:00:00+00:00", "estimated_days": 0},
+        {"id": "Q-LIVE", "source_type": "quote", "source_quote_id": "DOC-LIVE", "status": "approved",
+         "approved_at": "2026-12-15T10:30:00+00:00", "estimated_days": 0},
+        {"id": "INV-DRAFT", "source_type": "invoice", "parent_estimate_id": "Q-LIVE", "status": "draft",
+         "estimated_days": 0},
+    ])
+    raw["devis"] = [
+        {"id": "DOC-OLD-1", "archived_at": "2026-11-01T10:00:00+00:00", "quote_date": None,
+         "extracted_data": {"date_devis": "2026-10-28"}},
+        {"id": "DOC-OLD-2", "archived_at": "2026-12-01T10:00:00+00:00", "quote_date": None,
+         "extracted_data": {"date_devis": "2026-11-01"}},
+        {"id": "DOC-LIVE", "archived_at": None, "quote_date": None, "extracted_data": {"date_devis": "2026-12-14"}},
+    ]
+    fields = {intent.selector: intent.value for intent in _build(raw).form_field_intents}
+    assert fields == {
+        FormFieldSelector.KILOMETRAGE: "123456",                 # unchanged: vehicule first
+        FormFieldSelector.REFERENCE_DOSSIER: "ES01234",          # Wexia's claim_number, not reference_number
+        FormFieldSelector.DATE_MEC_VEH: "05/04/2018",
+        FormFieldSelector.DATE_DEVIS: "14/12/2026",              # the live linked quote's own date
+        FormFieldSelector.DATE_VALIDATION_DEVIS: "15/12/2026",   # that quote's Wexia approval date
+    }                                                            # 0 days: no NbreJourImmobilisation
+
+
+def _approved_quote(approved_at, date_devis="2026-06-10"):
+    raw = _base_input(chiffrage={"source_type": "quote", "source_quote_id": "DOC-1", "approved_at": approved_at})
+    raw["devis"] = [{"id": "DOC-1", "extracted_data": {"date_devis": date_devis}}]
+    return {intent.selector: intent.value for intent in _build(raw).form_field_intents}
+
+
+@pytest.mark.parametrize("approved_at,expected", [
+    # Morocco on UTC+1 (IANA tzdata 2026f): an approval after 23:00 UTC is the next day there
+    ("2026-06-10T23:30:00+00:00", "11/06/2026"),
+    ("2026-06-10T23:30:00Z", "11/06/2026"),
+    ("2026-06-10T22:59:59+00:00", "10/06/2026"),
+    ("2026-06-11T00:30:00+02:00", "10/06/2026"),            # 22:30 UTC = 23:30 in Casablanca
+    # Morocco on UTC+0 (Ramadan 2026; and from 2026-09-20 per tzdata 2026f): the UTC date
+    ("2026-03-01T23:30:00+00:00", "01/03/2026"),
+    ("2026-12-15T23:30:00+00:00", "15/12/2026"),
+])
+def test_the_quote_approval_date_is_the_casablanca_calendar_date(approved_at, expected):
+    fields = _approved_quote(approved_at)
+    assert fields[FormFieldSelector.DATE_VALIDATION_DEVIS] == expected
+    assert fields[FormFieldSelector.DATE_DEVIS] == "10/06/2026"   # a date-only field: exactly as exported
+
+
+def test_an_approval_timestamp_without_an_offset_supplies_no_validation_date():
+    """No offset, no instant: it cannot be placed in Casablanca, so the
+    field is left to the employee rather than guessed."""
+    fields = _approved_quote("2026-06-10T23:30:00")
+    assert FormFieldSelector.DATE_VALIDATION_DEVIS not in fields
+    assert fields[FormFieldSelector.DATE_DEVIS] == "10/06/2026"
+
+
+def test_date_only_fields_are_never_shifted():
+    raw = _base_input(dossier={"first_registration_date": "2018-12-31"},
+                      chiffrage={"source_type": "quote", "source_quote_id": "DOC-1",
+                                 "approved_at": "2026-12-31T23:59:00+00:00"})
+    raw["devis"] = [{"id": "DOC-1", "extracted_data": {"date_devis": "2026-12-31"}}]
+    fields = {intent.selector: intent.value for intent in _build(raw).form_field_intents}
+    assert fields[FormFieldSelector.DATE_MEC_VEH] == "31/12/2018"
+    assert fields[FormFieldSelector.DATE_DEVIS] == "31/12/2026"
+
+
+def test_casablanca_comes_from_the_pinned_tzdata_package_not_the_host(monkeypatch):
+    """Central (Linux) and the runner (Windows, which has no zone
+    database) must compute the same plan hash: the zone is read from the
+    locked tzdata package even when the host has none."""
+    import zoneinfo
+    from mcma.planning import plan as plan_module
+
+    zoneinfo.reset_tzpath([])                              # a host with no zone database
+    plan_module._casablanca.cache_clear()
+    try:
+        assert _approved_quote("2026-06-10T23:30:00+00:00")[FormFieldSelector.DATE_VALIDATION_DEVIS] == "11/06/2026"
+    finally:
+        zoneinfo.reset_tzpath()
+        plan_module._casablanca.cache_clear()
+
+
+def test_an_archived_linked_quote_supplies_no_quote_dates():
+    raw = _base_input(chiffrage={"source_type": "quote", "source_quote_id": "DOC-1",
+                                 "approved_at": "2026-12-10T10:00:00+00:00"})
+    raw["devis"] = [{"id": "DOC-1", "archived_at": "2026-12-11T10:00:00+00:00",
+                     "extracted_data": {"date_devis": "2026-12-09"}}]
+    selectors = {intent.selector for intent in _build(raw).form_field_intents}
+    assert not selectors & {FormFieldSelector.DATE_DEVIS, FormFieldSelector.DATE_VALIDATION_DEVIS}
+
+
+def test_no_selector_can_name_date_rdv_or_date_fin_travaux():
+    """Left to the employee: no Wexia field states them."""
+    assert not {s.value for s in FormFieldSelector} & {"DateRdvSoc", "HeureRdv", "DateFinTravaux", "HeureFinTravaux"}
+
+
+@pytest.mark.parametrize("parent", [None, "MISSING", "CH-1"])
+def test_unlinked_quote_and_invoice_approval_do_not_supply_quote_dates(parent):
+    raw = _base_input(
+        dossier={"first_registration_date": "2026-02-30"},
+        chiffrage={"source_type": "invoice", "parent_estimate_id": parent, "approved_at": "2026-12-29T12:00:00Z"},
+    )
+    raw["devis"] = [{"id": "DOC-1", "extracted_data": {"date_devis": "2026-12-09"}}]
+    assert _build(raw).form_field_intents == ()
+
+
 def test_part_responsabilite_accepts_confirmed_values():
     for rate in (0, 50, 100):
         plan = _build(_base_input(dossier={"responsibility_rate": rate}))

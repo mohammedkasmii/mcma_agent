@@ -88,6 +88,15 @@ UPDATE_FIELDS = ["IdRapportDefDet", "IdRubrique", "LibRubrique", "MontantHT", "T
                  "TauxVetuste", "MontantVetuste", "IdMission"]
 DELETE_FIELDS = UPDATE_FIELDS[:-1]
 SCRIPT = "/SinAuto_MCMA/js/gestionExpert.js"
+# SinAuto's own jQuery and date-mask plugin, as the live index loads them (vendor/README.md);
+# the live mission fragment's FormElements.init() runs $('.input-mask-date').mask('99/99/9999').
+JQUERY = "/SinAuto_MCMA/public/plugins/jquery/jquery.min.js"
+MASKEDINPUT = "/SinAuto_MCMA/public/plugins/maskedinput/jquery.maskedinput.min.js"
+_VENDOR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor")
+VENDOR_SCRIPTS = {
+    JQUERY: open(os.path.join(_VENDOR, "jquery-2.1.3.min.js"), encoding="utf-8").read(),
+    MASKEDINPUT: open(os.path.join(_VENDOR, "jquery.maskedinput-1.4.1.min.js"), encoding="utf-8").read(),
+}
 # What the real search landing page loads and sends on its own (seen live:
 # the canary stopped in SEARCH on these). Served inert, the browser must
 # never request any of them.
@@ -347,6 +356,8 @@ PAGE_JS = r"""
     xhr('POST', G + 'getMission/idMission/' + encodeURIComponent(M), null, function (s, t) {
       if (s !== 200) return;
       document.getElementById('mission').innerHTML = t;
+      // the live fragment's FormElements.init(): SinAuto's date mask on .input-mask-date
+      if (window.jQuery && jQuery.fn.mask) jQuery('.input-mask-date').mask('99/99/9999');
       var mutuelle = document.getElementById('MontantChargeMutuelle');
       if (mutuelle && mutuelle.getAttribute('data-mode') === 'missing') delete window.ChangeTvaRecup;
       var table = document.getElementById('RapportDetTable');
@@ -449,8 +460,13 @@ def _charge_inputs(c: dict) -> str:
     )
 
 
+SAVED_HEADER = ("ReferenceDossier__S", "DateMECVeh__DA", "DateDevis__DA", "DateValDevis__DA", "DateFinTravaux__DA")
+
+
 def _fragment(values: dict, markup: str = "normal", summary_bias: str = "0", charges: dict = None) -> str:
-    v = {k: html.escape(str(x), quote=True) for k, x in values.items()}
+    v = {k: html.escape(str(x), quote=True) for k, x in values.items() if k != "header"}
+    # the header fields as the portal last saved them (empty on a new mission)
+    h = {name: html.escape(str((values.get("header") or {}).get(name, "")), quote=True) for name in SAVED_HEADER}
     m = MARKUPS[markup]
     return (
         # As captured: the header, summary and charge fields inside #formExpertMission, with the
@@ -460,13 +476,18 @@ def _fragment(values: dict, markup: str = "normal", summary_bias: str = "0", cha
         f'<input id="IdMission" name="IdMission__I" type="hidden" value="{v["id_mission"]}">'
         f'<input id="ReferenceMission__S" value="{v["reference_mission"]}" readonly>'
         f'<input id="MatriculeVeh" value="{v["matricule"]}" readonly>'
-        '<input id="ReferenceDossier" name="ReferenceDossier__S" value="">'
+        f'<input type="text" id="ReferenceDossier" name="ReferenceDossier__S" value="{h["ReferenceDossier__S"]}">'
         # the live form repeats id="modeReparation" on form-group wrappers
         + "".join(_MODE_INPUT.format(label=html.escape(label)) for label in m["labels"])
         + '<div class="form-group" id="modeReparation"></div>' * m["divs"]
         + '<label><input type="checkbox" id="VehRepareI"> Vehicule repare</label>'
         f'<input id="Kilometrage" name="Kilometrage__I" value="{v.get("kilometrage", "")}">'
-        '<input id="DateFinTravaux" name="DateFinTravaux__DA" value="">'
+        f'<input type="text" id="DateFinTravaux" name="DateFinTravaux__DA" class="input-mask-date" '
+        f'value="{h["DateFinTravaux__DA"]}">'
+        f'<input type="text" id="DateMECVeh" name="DateMECVeh__DA" class="input-mask-date" '
+        f'value="{h["DateMECVeh__DA"]}">'
+        f'<input id="DateDevis" type="text" name="DateDevis__DA" value="{h["DateDevis__DA"]}">'
+        f'<input id="DateValDevis" type="text" name="DateValDevis__DA" value="{h["DateValDevis__DA"]}">'
         + (_GC_BLOCKS if m["gc"] else "")
         # the summary the page fills after each saved row (no summary #MontantTTC exists)
         + f'<input type="text" id="MontantReparation" name="MontantReparation__M" class="{_MONEY}" '
@@ -559,6 +580,7 @@ class _Portal(_Server):
         page, its reads, the dropdown and the creates -- e.g. a final
         action, an edit or a delete."""
         allowed = {("GET", SEARCH_PAGE), ("POST", SEARCH), ("GET", OPEN), ("GET", INDEX), ("GET", SCRIPT),
+                   ("GET", JQUERY), ("GET", MASKEDINPUT),
                    ("POST", FORM), ("POST", ROWS), ("POST", DROPDOWN), ("POST", SAVE)}
         return [entry for entry in self.log if entry not in allowed]
 
@@ -584,9 +606,12 @@ class _Portal(_Server):
                 return 403, {}, "no selection"
             # The live index declares its favicon; a visible Chromium fetches it itself.
             return 200, html_ct, (f'<!doctype html><html><head><link rel="icon" href="{FAVICON}">'
+                                  f'<script src="{JQUERY}"></script><script src="{MASKEDINPUT}"></script>'
                                   f'<script src="{SCRIPT}"></script></head>'
                                   f'<body data-mission="{ID_MISSION}" data-background='
                                   f'"{1 if self.index_background else 0}"><div id="mission"></div></body></html>')
+        if method == "GET" and path in VENDOR_SCRIPTS:
+            return 200, {"Content-Type": "application/javascript"}, VENDOR_SCRIPTS[path]
         if (method, path) == ("GET", SCRIPT):
             return 200, {"Content-Type": "application/javascript"}, PAGE_JS
         if (method, path) == ("POST", FORM):
@@ -647,6 +672,7 @@ class _Portal(_Server):
             if not xrw or fields.get("IdMission__I") != ID_MISSION or len(pairs) != len(fields):
                 return 200, html_ct, json.dumps({"state": "error", "message": "bad save"})
             self.form["kilometrage"] = fields.get("Kilometrage__I", "")
+            self.form["header"] = {name: fields.get(name, "") for name in SAVED_HEADER}
             return 200, html_ct, json.dumps({"state": "success", "message": "Mission enregistr\u00e9e"})
         return super().answer(method, path, headers, body)
 
@@ -1166,6 +1192,17 @@ def _manual_records(evidence):
             for r in evidence["records"] if r["phase"] == "MANUAL" and r["resource_type"] != "script"]
 
 
+# The four Mode Normal header fields (synthetic values), by the form name Enregistrer posts.
+HEADER_VALUES = {"ReferenceDossier": "ES00042", "DateMECVeh": "03/02/2015", "DateDevis": "09/12/2026",
+                 "DateValDevis": "10/12/2026"}
+_READ_HEADERS_JS = """(ids) => Object.fromEntries(ids.map((id) => {
+    const el = document.getElementById(id);
+    return [id, {value: el.value, served: el.getAttribute('value')}];
+}))"""
+# SinAuto's own jquery.maskedinput keeps its handler under this data key once .mask() ran.
+_MASKED_JS = "() => !!(window.jQuery && jQuery('#DateMECVeh').data('rawMaskFn'))"
+
+
 def test_after_the_takeover_the_employee_saves_kilometrage_in_the_same_window_and_the_agent_sends_nothing():
     states: list = []
     gate = HumanTakeoverGate(on_change=states.append)
@@ -1175,6 +1212,8 @@ def test_after_the_takeover_the_employee_saves_kilometrage_in_the_same_window_an
         # The button is enabled once central has confirmed READY_FOR_HUMAN_REVIEW.
         await _until(lambda: gate.state is TakeoverState.ARMED)
         seen["agent_value"] = (await page.evaluate(_READ_KM_JS))["value"]
+        seen["headers_at_review"] = await page.evaluate(_READ_HEADERS_JS, list(HEADER_VALUES))
+        seen["masked_at_review"] = await page.evaluate(_MASKED_JS)
         assert gate.request() is True                         # "Prendre la main"
         await _until(lambda: gate.state is TakeoverState.MANUAL)
         reloads = portal.log.count(("POST", FORM))
@@ -1184,13 +1223,22 @@ def test_after_the_takeover_the_employee_saves_kilometrage_in_the_same_window_an
         await _until(lambda: page.evaluate("() => document.getElementById('Kilometrage')"
                                            ".getAttribute('value') === '91000'"))
         seen["reloaded"] = await page.evaluate(_READ_KM_JS)
+        seen["headers_reloaded"] = await page.evaluate(_READ_HEADERS_JS, list(HEADER_VALUES))
+        seen["masked_reloaded"] = await page.evaluate(_MASKED_JS)
         seen["part_after_save"] = await page.evaluate(_READ_PART_JS)
         await page.click("#CloturerRapport")                  # a final action: stays blocked
         await asyncio.sleep(1.0)
 
+    headers = {
+        FormFieldSelector.REFERENCE_DOSSIER: "ES00042",
+        FormFieldSelector.DATE_MEC_VEH: "03/02/2015",
+        FormFieldSelector.DATE_DEVIS: "09/12/2026",
+        FormFieldSelector.DATE_VALIDATION_DEVIS: "10/12/2026",
+    }
+    extra_fields = tuple(FormFieldIntent(key, value, (RepairWorkflow.MODE_NORMAL,)) for key, value in headers.items())
     calls: list = []
     with _Portal() as portal:
-        outcome, evidence, _ = _canary(portal, takeover=gate, employee=_AfterReady(act), page_calls=calls)
+        outcome, evidence, _ = _canary(portal, extra_fields, takeover=gate, employee=_AfterReady(act), page_calls=calls)
     assert outcome == "READY_FOR_HUMAN_REVIEW", _why(evidence, portal)
     assert evidence["takeover"] == "MANUAL"
     assert states[:3] == [TakeoverState.ARMED, TakeoverState.REQUESTED, TakeoverState.MANUAL]
@@ -1203,11 +1251,22 @@ def test_after_the_takeover_the_employee_saves_kilometrage_in_the_same_window_an
     fields = dict(pairs)
     assert fields["Kilometrage__I"] == "91000" and fields["IdMission__I"] == ID_MISSION
     assert fields["DateFinTravaux__DA"] == ""
+    assert {name: fields[name] for name in ("ReferenceDossier__S", "DateMECVeh__DA", "DateDevis__DA", "DateValDevis__DA")} == {
+        "ReferenceDossier__S": "ES00042", "DateMECVeh__DA": "03/02/2015",
+        "DateDevis__DA": "09/12/2026", "DateValDevis__DA": "10/12/2026",
+    }
     assert set(fields) <= MISSION_FORM_FIELD_NAMES and len(pairs) == len(fields)
     assert "PartResponsabilite" not in body                    # SinAuto's locked field is never sent
     # saved: the reloaded form shows her value; SinAuto's lock is back in place
     assert seen["reloaded"] == {"value": "91000", "served": "91000"}
     assert seen["part_after_save"] == {"value": "0", "disabled": True}
+    # the four header fields: filled by the agent through SinAuto's live date mask, read back at
+    # review, posted by her Enregistrer, and still there in the form SinAuto reloads after it
+    assert seen["masked_at_review"] is True and seen["masked_reloaded"] is True
+    assert {k: v["value"] for k, v in seen["headers_at_review"].items()} == HEADER_VALUES
+    assert seen["headers_reloaded"] == {k: {"value": v, "served": v} for k, v in HEADER_VALUES.items()}
+    assert portal.form["header"] == {f"{k}__{'S' if k == 'ReferenceDossier' else 'DA'}": v
+                                     for k, v in HEADER_VALUES.items()} | {"DateFinTravaux__DA": ""}
     # the portal saw the agent's three rows, her one save, and nothing final
     assert len(portal.writes()) == 3
     assert portal.unexpected() == [("POST", ENREGISTRER)]
