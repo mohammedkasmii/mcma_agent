@@ -74,7 +74,7 @@ from mcma.domain.values import (
 #   ObservationMission     <- observations_expert.texte, else dossier.expert_observations (:442-445)
 # The fields above apply to both workflows. The December 31 Mode Normal
 # form confirms four additional controls: ReferenceDossier uses Wexia's
-# internal claim_number, DateMECVeh uses first_registration_date, and the
+# reference_number, DateMECVeh uses first_registration_date, and the
 # two quote dates use the quote linked to the selected estimate or its parent:
 # DateDevis its exported date as is, DateValDevis the calendar date of its
 # Wexia approval timestamp in Africa/Casablanca (zone rules from the locked
@@ -82,7 +82,7 @@ from mcma.domain.values import (
 
 _VALID_RESPONSIBILITY_RATES = frozenset({"0", "50", "100"})
 
-BUILDER_VERSION = "inc05-5"
+BUILDER_VERSION = "inc05-6"
 
 _CENT = Decimal("0.01")
 
@@ -459,7 +459,7 @@ def _estimate_lineage(chiffrage, chiffrages):
 def _mode_normal_header_fields(typed_input, chiffrage) -> Tuple[FormFieldIntent, ...]:
     dossier = typed_input.dossier
     values = {
-        FormFieldSelector.REFERENCE_DOSSIER: (dossier.claim_number or "").strip(),
+        FormFieldSelector.REFERENCE_DOSSIER: (dossier.reference_number or "").strip(),
         FormFieldSelector.DATE_MEC_VEH: _portal_date(
             typed_input.vehicule.first_registration_date or dossier.first_registration_date
         ),

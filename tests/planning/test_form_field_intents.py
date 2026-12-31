@@ -15,7 +15,7 @@ from mcma.planning.plan import FormFieldIntent, build_mission_normal_plan
 def _base_input(**overrides) -> dict:
     raw = {
         "dossier": {
-            "reference_number": "REF-1",
+            "claim_number": "ES00001",
             "mission_type": "normal",
             "incident_description": "MODE NORMAL",
             "is_reform": False,
@@ -88,7 +88,8 @@ def test_nbre_jour_immobilisation_only_when_positive():
 @pytest.mark.parametrize("invoice_quote_link", [None, "DOC-1"])
 def test_mode_normal_header_uses_wexia_reference_and_the_linked_quotes_dates(invoice_quote_link):
     raw = _base_input(
-        dossier={"claim_number": "ES00042", "first_registration_date": "2014-01-01"},
+        dossier={"claim_number": "ES00042", "reference_number": " MCM01-01-25.WEX0042 ",
+                 "first_registration_date": "2014-01-01"},
         vehicule={"first_registration_date": "2015-02-03"},
         chiffrage={"source_type": "invoice", "source_quote_id": invoice_quote_link,
                    "parent_estimate_id": "REV-1", "approved_at": "2026-12-29T12:00:00Z"},
@@ -104,7 +105,7 @@ def test_mode_normal_header_uses_wexia_reference_and_the_linked_quotes_dates(inv
     ]
     fields = _build(raw).form_field_intents
     assert {intent.selector.value: intent.value for intent in fields} == {
-        "ReferenceDossier": "ES00042", "DateMECVeh": "03/02/2015",
+        "ReferenceDossier": "MCM01-01-25.WEX0042", "DateMECVeh": "03/02/2015",
         "DateDevis": "09/12/2026", "DateValDevis": "10/12/2026",
     }
     assert all(intent.applicable_workflows == (RepairWorkflow.MODE_NORMAL,) for intent in fields)
@@ -142,7 +143,7 @@ def test_a_final_invoice_takes_its_dates_from_its_own_quote_not_from_other_appro
     fields = {intent.selector: intent.value for intent in _build(raw).form_field_intents}
     assert fields == {
         FormFieldSelector.KILOMETRAGE: "123456",                 # unchanged: vehicule first
-        FormFieldSelector.REFERENCE_DOSSIER: "ES01234",          # Wexia's claim_number, not reference_number
+        FormFieldSelector.REFERENCE_DOSSIER: "REF-OTHER",       # Wexia's reference_number
         FormFieldSelector.DATE_MEC_VEH: "05/04/2018",
         FormFieldSelector.DATE_DEVIS: "14/12/2026",              # the live linked quote's own date
         FormFieldSelector.DATE_VALIDATION_DEVIS: "15/12/2026",   # that quote's Wexia approval date
@@ -217,6 +218,17 @@ def test_an_archived_linked_quote_supplies_no_quote_dates():
 def test_no_selector_can_name_date_rdv_or_date_fin_travaux():
     """Left to the employee: no Wexia field states them."""
     assert not {s.value for s in FormFieldSelector} & {"DateRdvSoc", "HeureRdv", "DateFinTravaux", "HeureFinTravaux"}
+
+
+@pytest.mark.parametrize("reference", [None, "", "   "], ids=["missing", "empty", "blank"])
+def test_ref_dossier_is_omitted_without_a_reference_number_even_with_a_claim_number(reference):
+    dossier = {"claim_number": "ES00042"}
+    if reference is not None:
+        dossier["reference_number"] = reference
+    plan = _build(_base_input(dossier=dossier))
+    assert FormFieldSelector.REFERENCE_DOSSIER not in {intent.selector for intent in plan.form_field_intents}
+    # identity: a blank reference is a missing one -- the claim number stands in, as before
+    assert plan.expected_identity.insurer_reference.value == "ES00042"
 
 
 @pytest.mark.parametrize("parent", [None, "MISSING", "CH-1"])

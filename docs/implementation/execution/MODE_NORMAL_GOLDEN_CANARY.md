@@ -77,7 +77,7 @@ A **separate production adapter**, not a relaxation of the generic writer.
 - Header fields from the plan, each filled then read back exactly:
   | SinAuto field | Form name | Wexia source |
   |---|---|---|
-  | Ref. Dossier | `ReferenceDossier__S` | `dossier.claim_number` (Wexia's internal number, trimmed) |
+  | Ref. Dossier | `ReferenceDossier__S` | `dossier.reference_number` (Wexia reference, trimmed; omitted when missing or blank -- never `claim_number`) |
   | Date MEC | `DateMECVeh__DA` | `vehicule.first_registration_date`, else `dossier.first_registration_date` |
   | Date Devis | `DateDevis__DA` | `extracted_data.date_devis` of the quote linked to the selected estimate or its parents (`source_quote_id`), if that quote is not archived |
   | Date Validation devis | `DateValDevis__DA` | `approved_at` of that quote's approved quote estimate, converted to `Africa/Casablanca` before taking the calendar date (rules from the locked `tzdata` package; a timestamp without an offset writes nothing) |

@@ -261,7 +261,11 @@ class WexiaInput(_Base):
 
     @property
     def primary_reference(self) -> Optional[str]:
-        return self.dossier.reference_number or self.dossier.claim_number or None
+        # A blank reference_number is a missing one (it falls back as None did).
+        for value in (self.dossier.reference_number, self.dossier.claim_number):
+            if isinstance(value, str) and value.strip():
+                return value
+        return None
 
     @property
     def id_sinistre_raw(self) -> Optional[str]:
