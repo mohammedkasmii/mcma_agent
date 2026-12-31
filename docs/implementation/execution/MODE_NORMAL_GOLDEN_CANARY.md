@@ -263,9 +263,9 @@ restart with the canary off cannot finish. It then lands on
   `"takeover": "MANUAL"` and the employee's requests as `MANUAL` records.
 - Closing the window leads to the existing confirmation in the application,
   unchanged.
-- **Pending live evidence:** the Enregistrer request has not been captured
-  live yet. The rule above is built from the captured page code and form
-  markup; confirm it against a capture before the pilot uses the takeover.
+- **Live Enregistrer evidence (2026-12-31):** the save included the
+  `DateFinTravaux__DA` field, even when empty. SinAuto returned HTTP 200 with
+  `state: success`, then reloaded the same mission form and its saved rows.
   The row create, update and delete rules are from the live capture; what
   the live page sends after a delete (ma4 shows two deletes and no table
   reload) is not known -- any request other than those listed is denied.

@@ -781,14 +781,16 @@ def test_manual_mode_is_entered_only_from_a_clean_review_and_never_left():
 
 
 def test_the_employees_enregistrer_is_admitted_only_in_manual_mode():
+    # The live save serializes the work-end date even when the field is empty.
+    save = _human_save(_save_body(DateFinTravaux__DA=""))
     mission = _in_mission()
-    assert mission.decide(_human_save()).allow is False      # the agent's phases: never
+    assert mission.decide(save).allow is False               # the agent's phases: never
     review = _in_mission()
     review.enter_review()
-    assert review.decide(_human_save()).allow is False       # reviewing is not taking over
+    assert review.decide(save).allow is False                # reviewing is not taking over
     assert review.last_record.reason == "FINAL_ENDPOINT"
     manual = _in_manual()
-    assert manual.decide(_human_save()).allow
+    assert manual.decide(save).allow
     assert manual.last_record.reason == HUMAN_SAVE
     assert manual.decide(_human_save()).allow                # she may save again after another edit
     assert not manual.has_violation

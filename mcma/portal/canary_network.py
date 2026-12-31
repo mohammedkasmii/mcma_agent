@@ -189,21 +189,21 @@ _FINAL_ACTION_PATH_MARKERS = ("enregistrer", "valider", "soumettre", "soumission
 _FINAL_ACTION_SEGMENTS = frozenset({"ged"})
 FINAL_ACTION = "FINAL_ACTION"
 
-# The employee's own Enregistrer, in MANUAL only. Read from the captured
-# mission page (2026-12-28): EnregistrerMission() re-enables every input of
-# #formExpertMission and $.post()s its serialize() to this path, then
-# reloads getMission. Its request itself has not been captured yet.
+# The employee's own Enregistrer, in MANUAL only. The live save capture
+# (2026-12-31) confirms the form POST, followed by the mission form and
+# saved rows reloads.
 HUMAN_SAVE_PATH = "/SinAuto_MCMA/expertise/gestionExpert/expertEnregistrerMission"
 HUMAN_SAVE = "HUMAN_SAVE"
 HUMAN_SAVE_MAX_BODY_CHARS = 16384
-# The NAMED controls of the captured #formExpertMission -- the only names
-# serialize() can send (the locked PartResponsabilite select has no name).
+# Field names observed in the live #formExpertMission save. The locked
+# PartResponsabilite select has no name.
 MISSION_FORM_FIELD_NAMES = frozenset({
     "ReferenceDossier__S", "IdSinistre__I", "IdMission__I", "DateRdvSoc__DA", "HeureRdv__S",
     "DateMECVeh__DA", "Kilometrage__I", "DateDevis__DA", "DateValDevis__DA", "Depasse20000__S",
     "AccordAdverse__S", "MotifDesaccord__S", "VehReforme__S", "NbreJourImmobilisation__I",
-    "HeureFinTravaux__S", "TvaRecup__S", "RappCarence__S", "MontantReparation__M", "MontantTVA__M",
-    "MontantVetuste__M", "MontantFranchise__M", "MontantRemise__M", "MontantChargeSocietaire__M",
+    "DateFinTravaux__DA", "HeureFinTravaux__S", "TvaRecup__S", "RappCarence__S",
+    "MontantReparation__M", "MontantTVA__M", "MontantVetuste__M", "MontantFranchise__M",
+    "MontantRemise__M", "MontantChargeSocietaire__M",
     "MontantChargeMutuelle__M", "IsConfirmMTACM__S", "TypeReforme__S", "ValeurVenaleEstime__M",
     "Epaviste__S", "OffreEpave__M", "TelEpaviste__S", "ValeurVenale__M", "MontantEpave__M",
     "MontantDommage__M", "ObservationMission__S",

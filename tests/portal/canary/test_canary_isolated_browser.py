@@ -466,6 +466,7 @@ def _fragment(values: dict, markup: str = "normal", summary_bias: str = "0", cha
         + '<div class="form-group" id="modeReparation"></div>' * m["divs"]
         + '<label><input type="checkbox" id="VehRepareI"> Vehicule repare</label>'
         f'<input id="Kilometrage" name="Kilometrage__I" value="{v.get("kilometrage", "")}">'
+        '<input id="DateFinTravaux" name="DateFinTravaux__DA" value="">'
         + (_GC_BLOCKS if m["gc"] else "")
         # the summary the page fills after each saved row (no summary #MontantTTC exists)
         + f'<input type="text" id="MontantReparation" name="MontantReparation__M" class="{_MONEY}" '
@@ -639,7 +640,7 @@ class _Portal(_Server):
         if (method, path) == ("GET", FAVICON):
             return 200, {"Content-Type": "image/x-icon"}, "ico"
         if (method, path) == ("POST", ENREGISTRER):
-            # The reply shape EnregistrerMission() expects (from the page code; not yet captured).
+            # The state consumed by EnregistrerMission() in the live save reply.
             self.enregistrer_bodies.append(body)
             pairs = parse_qsl(body, keep_blank_values=True)
             fields = dict(pairs)
@@ -1201,6 +1202,7 @@ def test_after_the_takeover_the_employee_saves_kilometrage_in_the_same_window_an
     pairs = parse_qsl(body, keep_blank_values=True)
     fields = dict(pairs)
     assert fields["Kilometrage__I"] == "91000" and fields["IdMission__I"] == ID_MISSION
+    assert fields["DateFinTravaux__DA"] == ""
     assert set(fields) <= MISSION_FORM_FIELD_NAMES and len(pairs) == len(fields)
     assert "PartResponsabilite" not in body                    # SinAuto's locked field is never sent
     # saved: the reloaded form shows her value; SinAuto's lock is back in place
