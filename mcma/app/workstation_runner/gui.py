@@ -19,9 +19,29 @@ from tkinter import ttk
 from mcma.app.workstation_runner.config import ConfigError, build_config
 from mcma.app.workstation_runner.controller import ControllerState, RunnerController, StatusMessage
 from mcma.app.workstation_runner.sessions import AccountState
+from mcma.app.workstation_runner.takeover import HumanTakeoverGate, TakeoverState
 
 _CONFIG_INVALID_TEXT = "URL du serveur, certificat CA ou nom du poste invalide."
 _CLOSING_TEXT = "Fermeture…"
+
+# "Prendre la main" (see takeover.py): the button is enabled ONLY while the
+# gate is ARMED -- central has confirmed READY_FOR_HUMAN_REVIEW for the run.
+TAKEOVER_BUTTON_TEXT = "Prendre la main"
+TAKEOVER_TEXT = {
+    TakeoverState.IDLE: "",
+    TakeoverState.ARMED: (
+        "Remplissage vérifié. Pour modifier la mission (champs ou rubriques) et l'enregistrer vous-même, "
+        "cliquez sur « Prendre la main » : la fenêtre SinAuto ouverte par l'agent devient la vôtre."
+    ),
+    TakeoverState.REQUESTED: "Passage en mode manuel…",
+    TakeoverState.MANUAL: (
+        "Mode manuel : l'agent n'agit plus dans la fenêtre SinAuto. Vous pouvez y modifier les champs "
+        "et les rubriques (ajouter, corriger, supprimer) que SinAuto vous laisse modifier, puis "
+        "cliquer vous-même sur Enregistrer. Valider, Soumettre, "
+        "Clôturer et GED restent bloqués. Fermez la fenêtre une fois terminé, puis confirmez dans "
+        "l'application."
+    ),
+}
 
 _POLL_INTERVAL_MS = 150
 _QUEUE_MAXSIZE = 64
@@ -101,6 +121,9 @@ class RunnerApp:
         # same "worker threads only ever put_nowait(), only the Tk polling
         # loop reads and touches a widget" discipline as the two above.
         self._job_status_queue: "queue.Queue[str]" = queue.Queue(maxsize=_QUEUE_MAXSIZE)
+        # ... and a FOURTH for the takeover gate's states (same discipline).
+        self._takeover_queue: "queue.Queue[TakeoverState]" = queue.Queue(maxsize=_QUEUE_MAXSIZE)
+        self._takeover: HumanTakeoverGate | None = None
         self._root = root if root is not None else tk.Tk()
         self._root.title("MCMA — Poste agent")
         self._root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -117,6 +140,17 @@ class RunnerApp:
         # things and must never overwrite each other.
         self._job_status_var = tk.StringVar(master=self._root, value="")
         ttk.Label(self._root, textvariable=self._job_status_var, wraplength=360).pack(padx=16, pady=(0, 8))
+
+        # "Prendre la main": always present, disabled unless the gate is ARMED.
+        self._takeover_frame = ttk.Frame(self._root)
+        self._takeover_var = tk.StringVar(master=self._root, value="")
+        ttk.Label(self._takeover_frame, textvariable=self._takeover_var, wraplength=360).pack(anchor="w")
+        self._takeover_button = ttk.Button(
+            self._takeover_frame, text=TAKEOVER_BUTTON_TEXT, command=self._on_takeover_clicked,
+        )
+        self._takeover_button.state(["disabled"])
+        self._takeover_button.pack(anchor="w", pady=(4, 0))
+        self._takeover_frame.pack(padx=16, pady=(0, 8), fill="x")
 
         self._pairing_frame = ttk.Frame(self._root)
         ttk.Label(self._pairing_frame, text="URL du serveur central").pack(anchor="w")
@@ -311,6 +345,36 @@ class RunnerApp:
             return  # same guard as _render()/_render_accounts(): never touch a widget once closing has begun
         self._job_status_var.set(text)
 
+    def bind_takeover(self, gate: HumanTakeoverGate) -> None:
+        self._takeover = gate
+
+    def _enqueue_takeover(self, state: TakeoverState) -> None:
+        """The gate's on_change -- called from the job worker's thread."""
+        try:
+            self._takeover_queue.put_nowait(state)
+        except queue.Full:
+            pass
+
+    def _poll_takeover(self) -> None:
+        try:
+            while True:
+                self._render_takeover(self._takeover_queue.get_nowait())
+        except queue.Empty:
+            pass
+        self._root.after(_POLL_INTERVAL_MS, self._poll_takeover)
+
+    def _render_takeover(self, state: TakeoverState) -> None:
+        if self._closing_ui:
+            return
+        self._takeover_var.set(TAKEOVER_TEXT[state])
+        self._takeover_button.state(["!disabled"] if state is TakeoverState.ARMED else ["disabled"])
+
+    def _on_takeover_clicked(self) -> None:
+        """Disabled first, whatever the answer: one click, one way."""
+        self._takeover_button.state(["disabled"])
+        if self._takeover is not None:
+            self._takeover.request()
+
     def _on_account_button_clicked(self, account_id: str) -> None:
         """Never performs browser/Playwright work itself, and never accepts
         or displays a credential/OTP -- those are typed directly into the
@@ -344,6 +408,7 @@ class RunnerApp:
             return
         self._closing_ui = True
         self._associate_button.state(["disabled"])
+        self._takeover_button.state(["disabled"])
         for widgets in self._account_rows.values():
             widgets["button"].state(["disabled"])
         self._status_var.set(_CLOSING_TEXT)
@@ -364,5 +429,6 @@ class RunnerApp:
         self._root.after(_POLL_INTERVAL_MS, self._poll_queue)
         self._root.after(_POLL_INTERVAL_MS, self._poll_accounts)
         self._root.after(_POLL_INTERVAL_MS, self._poll_job_status)
+        self._root.after(_POLL_INTERVAL_MS, self._poll_takeover)
         self._controller.start()
         self._root.mainloop()

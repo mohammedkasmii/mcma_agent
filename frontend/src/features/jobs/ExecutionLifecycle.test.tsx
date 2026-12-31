@@ -180,20 +180,20 @@ describe("READY_FOR_HUMAN_REVIEW", () => {
     renderAppAt(runPath(A, EXECUTION_JOB_WIRE.job_id));
 
     expect(
-      await screen.findByText("Remplissage terminé. Vérifiez les saisies dans cette fenêtre de consultation. Pour modifier ou enregistrer le dossier, ouvrez la même mission dans votre navigateur SinAuto habituel."),
+      await screen.findByText("Remplissage terminé. Vérifiez les saisies dans la fenêtre SinAuto ouverte par l'agent. Pour modifier ou enregistrer le dossier, cliquez sur « Prendre la main » dans l'agent du poste : la même fenêtre devient la vôtre, vous pouvez modifier les champs et les rubriques, puis cliquer vous-même sur Enregistrer."),
     ).toBeInTheDocument();
     expect(
       screen.getByText(
-        "Aucune validation finale ni clôture n'a été effectuée automatiquement. Dans cette fenêtre, les modifications et les actions finales sont bloquées.",
+        "Aucune validation finale ni clôture n'a été effectuée automatiquement. Valider, Soumettre, Clôturer et GED restent bloqués dans cette fenêtre. Une fois la main prise, l'agent n'y agit plus.",
       ),
     ).toBeInTheDocument();
     // The panel heading and the "action requise" tag both carry it.
     expect(screen.getAllByText(/Vérification à faire/).length).toBeGreaterThan(0);
-    // Edits and saving happen in the employee's usual SinAuto browser, never
-    // in the agent's consultation window.
+    // Edits and saving happen in the same window, after the employee's
+    // "Prendre la main" in the workstation runner.
     expect(
       screen.getByText(
-        "Pour toute modification ou l'enregistrement, ouvrez la même mission dans votre navigateur SinAuto habituel.",
+        "Pour modifier ou enregistrer, cliquez sur « Prendre la main » dans l'agent du poste, puis modifiez les champs ou les rubriques (ajout, correction, suppression) et cliquez vous-même sur Enregistrer dans la même fenêtre.",
       ),
     ).toBeInTheDocument();
     expect(screen.queryByText(/Effectuez vous-même les actions finales/)).toBeNull();
@@ -206,10 +206,10 @@ describe("READY_FOR_HUMAN_REVIEW", () => {
     backend([readyJob]);
     renderAppAt(runPath(A, EXECUTION_JOB_WIRE.job_id));
 
-    await screen.findByText("Remplissage terminé. Vérifiez les saisies dans cette fenêtre de consultation. Pour modifier ou enregistrer le dossier, ouvrez la même mission dans votre navigateur SinAuto habituel.");
+    await screen.findByText("Remplissage terminé. Vérifiez les saisies dans la fenêtre SinAuto ouverte par l'agent. Pour modifier ou enregistrer le dossier, cliquez sur « Prendre la main » dans l'agent du poste : la même fenêtre devient la vôtre, vous pouvez modifier les champs et les rubriques, puis cliquer vous-même sur Enregistrer.");
     expect(screen.queryByRole("button", { name: /Confirmer la vérification/ })).toBeNull();
     expect(
-      screen.getByText("La confirmation vous sera demandée une fois la fenêtre de consultation fermée."),
+      screen.getByText("La confirmation vous sera demandée une fois la fenêtre SinAuto fermée."),
     ).toBeInTheDocument();
   });
 
@@ -232,23 +232,23 @@ describe("READY_FOR_HUMAN_REVIEW", () => {
     backend([readyJob]);
     renderAppAt(runPath(A, EXECUTION_JOB_WIRE.job_id));
 
-    await screen.findByText("Remplissage terminé. Vérifiez les saisies dans cette fenêtre de consultation. Pour modifier ou enregistrer le dossier, ouvrez la même mission dans votre navigateur SinAuto habituel.");
+    await screen.findByText("Remplissage terminé. Vérifiez les saisies dans la fenêtre SinAuto ouverte par l'agent. Pour modifier ou enregistrer le dossier, cliquez sur « Prendre la main » dans l'agent du poste : la même fenêtre devient la vôtre, vous pouvez modifier les champs et les rubriques, puis cliquer vous-même sur Enregistrer.");
     expect(
-      screen.getByText("Fermez la fenêtre de consultation lorsque vous avez terminé."),
+      screen.getByText("Fermez la fenêtre SinAuto lorsque vous avez terminé."),
     ).toBeInTheDocument();
     expect(
-      screen.getByText("Relisez les saisies de l'agent dans la fenêtre de consultation."),
+      screen.getByText("Relisez les saisies de l'agent dans la fenêtre SinAuto ouverte par l'agent."),
     ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Confirmer la vérification" })).toBeNull();
     // And it does not claim the window is already closed.
-    expect(screen.queryByText(/La fenêtre de consultation est fermée/)).toBeNull();
+    expect(screen.queryByText(/La fenêtre SinAuto de l'agent est fermée/)).toBeNull();
   });
 
   it("shows no portal action and no fabricated finish time", async () => {
     backend([readyJob]);
     renderAppAt(runPath(A, EXECUTION_JOB_WIRE.job_id));
 
-    await screen.findByText("Remplissage terminé. Vérifiez les saisies dans cette fenêtre de consultation. Pour modifier ou enregistrer le dossier, ouvrez la même mission dans votre navigateur SinAuto habituel.");
+    await screen.findByText("Remplissage terminé. Vérifiez les saisies dans la fenêtre SinAuto ouverte par l'agent. Pour modifier ou enregistrer le dossier, cliquez sur « Prendre la main » dans l'agent du poste : la même fenêtre devient la vôtre, vous pouvez modifier les champs et les rubriques, puis cliquer vous-même sur Enregistrer.");
     for (const forbidden of ["Valider", "Clôturer", "Enregistrer SinAuto", "Finaliser", "GED"]) {
       expect(screen.queryByRole("button", { name: new RegExp(forbidden) })).toBeNull();
     }
@@ -275,7 +275,7 @@ describe("AWAITING_HUMAN_CONFIRMATION", () => {
     expect(screen.getByRole("heading", { name: "Confirmation requise" })).toBeInTheDocument();
     expect(
       screen.getByText(
-        "La fenêtre de consultation est fermée. Confirmez maintenant que votre vérification humaine est terminée, ou signalez un problème.",
+        "La fenêtre SinAuto de l'agent est fermée. Confirmez maintenant que votre vérification humaine est terminée, ou signalez un problème.",
       ),
     ).toBeInTheDocument();
     expect(
@@ -290,12 +290,12 @@ describe("AWAITING_HUMAN_CONFIRMATION", () => {
     renderAppAt(runPath(A, EXECUTION_JOB_WIRE.job_id));
 
     await screen.findByRole("button", { name: "Confirmer la vérification" });
-    expect(screen.queryByText("Fermez la fenêtre de consultation lorsque vous avez terminé.")).toBeNull();
+    expect(screen.queryByText("Fermez la fenêtre SinAuto lorsque vous avez terminé.")).toBeNull();
     expect(
-      screen.queryByText("Remplissage terminé. Vérifiez les saisies dans cette fenêtre de consultation. Pour modifier ou enregistrer le dossier, ouvrez la même mission dans votre navigateur SinAuto habituel."),
+      screen.queryByText("Remplissage terminé. Vérifiez les saisies dans la fenêtre SinAuto ouverte par l'agent. Pour modifier ou enregistrer le dossier, cliquez sur « Prendre la main » dans l'agent du poste : la même fenêtre devient la vôtre, vous pouvez modifier les champs et les rubriques, puis cliquer vous-même sur Enregistrer."),
     ).toBeNull();
     expect(
-      screen.queryByText("Relisez les saisies de l'agent dans la fenêtre de consultation."),
+      screen.queryByText("Relisez les saisies de l'agent dans la fenêtre SinAuto ouverte par l'agent."),
     ).toBeNull();
     expect(screen.queryByText(/Ce qu'il vous reste à faire/)).toBeNull();
   });

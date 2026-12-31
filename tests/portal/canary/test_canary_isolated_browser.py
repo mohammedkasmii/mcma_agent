@@ -30,6 +30,7 @@ deselected locally by -m "not egress_proof". All data is synthetic."""
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import html
 import json
 import os
@@ -42,6 +43,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 import pytest
 
+from mcma.app.workstation_runner.takeover import HumanTakeoverGate, TakeoverState, run_with_takeover
 from mcma.core.money import Money
 from mcma.domain.enums import FormFieldSelector, RepairWorkflow
 from mcma.domain.values import (
@@ -53,6 +55,7 @@ from mcma.domain.values import (
     RubriqueId,
 )
 from mcma.portal.browser import launch_browser
+from mcma.portal.canary_network import MISSION_FORM_FIELD_NAMES
 from mcma.portal.identity import ExpectedIdentity
 from mcma.portal.mode_normal_canary import _run_canary
 from mcma.portal.mode_normal_live import ModeNormalLiveDriver
@@ -66,8 +69,12 @@ SEARCH = f"{BASE}/FrontExpert/listeMissions"
 INDEX = f"{BASE}/gestionExpert/index"
 ROWS = f"{BASE}/gestionExpert/listeRapportDefDet"
 SAVE = f"{BASE}/gestionExpert/createRapportDefDet"
+UPDATE = f"{BASE}/gestionExpert/updateRapportDefDet"
+DELETE = f"{BASE}/gestionExpert/deleteRapportDefDet"
 DROPDOWN = "/SinAuto_MCMA/gestion/reparation/listeRubriqueFactureDet/"
 FAVICON = "/SinAuto_MCMA/public/images/logo-mcma.ico"
+ENREGISTRER = f"{BASE}/gestionExpert/expertEnregistrerMission"
+CLOTURER = f"{BASE}/gestionExpert/expertCloturerMission"
 # The portal's dropdown labels as captured (fixture copy, a subset).
 LABELS = {
     "1": "FOURNITURES CARROSSERIE (ORIGINES)", "2": "FOURNITURES CARROSSERIE (ADAPTABLES) ",
@@ -76,6 +83,10 @@ LABELS = {
 }
 CREATE_FIELDS = ["IdRapportDefDet", "LibRubrique", "IdRubrique", "MontantHT", "Taxe", "MontantTTC",
                  "TauxVetuste", "MontantVetuste", "edit", "delete", "IdMission"]
+# The captured (ma4) row edit and removal, in their order; the delete carries no IdMission.
+UPDATE_FIELDS = ["IdRapportDefDet", "IdRubrique", "LibRubrique", "MontantHT", "Taxe", "MontantTTC",
+                 "TauxVetuste", "MontantVetuste", "IdMission"]
+DELETE_FIELDS = UPDATE_FIELDS[:-1]
 SCRIPT = "/SinAuto_MCMA/js/gestionExpert.js"
 # What the real search landing page loads and sends on its own (seen live:
 # the canary stopped in SEARCH on these). Served inert, the browser must
@@ -126,11 +137,80 @@ PAGE_JS = r"""
     tb.innerHTML = '';
     DATA.forEach(function (r) {
       var tr = document.createElement('tr');
+      tr.setAttribute('data-rubrique', r.IdRubrique);
       [r.LibRubrique, r.MontantHT, r.Taxe, r.MontantTTC, r.TauxVetuste, r.MontantVetuste, ''].forEach(function (v) {
         var td = document.createElement('td'); td.textContent = v; tr.appendChild(td);
       });
+      // Modifier / Supprimer, as the employee uses them (icons: no text).
+      var actions = document.createElement('td');
+      actions.innerHTML = '<a href="#" class="edit" style="display:inline-block;width:12px;height:12px"></a>' +
+        '<a href="#" class="delete" style="display:inline-block;width:12px;height:12px"></a>';
+      actions.querySelector('a.edit').addEventListener('click', function (e) { e.preventDefault(); editRow(tr, r); });
+      actions.querySelector('a.delete').addEventListener('click', function (e) { e.preventDefault(); deleteRow(r); });
+      tr.appendChild(actions);
       tb.appendChild(tr);
     });
+  }
+  function form(fields) {
+    return fields.map(function (f) { return f[0] + '=' + encodeURIComponent(f[1]); }).join('&');
+  }
+  function rowFields(tr) {
+    var rub = tr.querySelector('#IdRubrique');
+    return {rub: rub, label: rub.options[rub.selectedIndex] ? rub.options[rub.selectedIndex].text : '',
+            ht: tr.querySelector('#MontantHT').value, taxe: tr.querySelector('#Taxe').value,
+            ttc: tr.querySelector('#MontantTTC').value, taux: tr.querySelector('#TauxVetuste').value,
+            vet: tr.querySelector('#MontantVetuste').value};
+  }
+  function updateRow(tr, r) {
+    // The captured updateRapportDefDet: nine fields, the row's own id, IdMission.
+    var f = rowFields(tr);
+    var body = form([['IdRapportDefDet', r.IdRapportDefDet], ['IdRubrique', f.rub.value], ['LibRubrique', f.label],
+                     ['MontantHT', f.ht], ['Taxe', f.taxe], ['MontantTTC', f.ttc], ['TauxVetuste', f.taux],
+                     ['MontantVetuste', f.vet], ['IdMission', M]]);
+    xhr('POST', G + 'updateRapportDefDet', body, function (s, t) {
+      if (s === 200 && JSON.parse(t).statut === 'success') loadTable(changeTvaRecup);
+    });
+  }
+  function deleteRow(r) {
+    // The captured deleteRapportDefDet: eight fields, no IdMission.
+    var body = form([['IdRapportDefDet', r.IdRapportDefDet], ['IdRubrique', r.IdRubrique],
+                     ['LibRubrique', r.LibRubrique], ['MontantHT', r.MontantHT], ['Taxe', r.Taxe],
+                     ['MontantTTC', r.MontantTTC], ['TauxVetuste', r.TauxVetuste],
+                     ['MontantVetuste', r.MontantVetuste]]);
+    xhr('POST', G + 'deleteRapportDefDet', body, function (s, t) {
+      if (s === 200 && JSON.parse(t).statut === 'success') loadTable(changeTvaRecup);
+    });
+  }
+  function editingRow(tr, r, onSave) {
+    // Ajouter or Modifier: the editing row's dropdown is read from the portal first.
+    xhr('POST', '/SinAuto_MCMA/gestion/reparation/listeRubriqueFactureDet/', null, function (s, t) {
+      if (s !== 200) return;
+      var opts = '<option value=""></option>';
+      JSON.parse(t).forEach(function (o) {
+        var opt = document.createElement('option'); opt.value = o.IdRubrique; opt.textContent = o.LibRubrique;
+        if (r && r.IdRubrique === o.IdRubrique) opt.setAttribute('selected', 'selected');
+        opts += opt.outerHTML;
+      });
+      var v = function (k) { return r ? String(r[k]).replace(/"/g, '') : ''; };
+      tr.innerHTML = '<td><select id="IdRubrique">' + opts + '</select></td>' +
+        '<td><input id="MontantHT" value="' + v('MontantHT') + '"></td>' +
+        '<td><input id="Taxe" value="' + v('Taxe') + '"></td><td><input id="MontantTTC" value="' + v('MontantTTC') + '"></td>' +
+        '<td><input id="TauxVetuste" value="' + v('TauxVetuste') + '"></td>' +
+        '<td><input id="MontantVetuste" value="' + v('MontantVetuste') + '"></td><td><a href="#" class="save">OK</a></td>';
+      tr.querySelector('a.save').addEventListener('click', function (e) { e.preventDefault(); onSave(tr); });
+      // the live onBeginEdit
+      tr.querySelector('#MontantHT').addEventListener('keyup', function () { window.CalculerMontantTTC(); });
+      tr.querySelector('#Taxe').addEventListener('keyup', function () { window.CalculerMontantTTC(); });
+      tr.querySelector('#MontantTTC').disabled = true;
+      if (!tr.parentNode) {
+        var tb = document.querySelector('#RapportDetTable tbody');
+        tb.insertBefore(tr, tb.firstChild);
+      }
+    });
+  }
+  function editRow(tr, r) {
+    if (document.getElementById('MontantHT')) return;
+    editingRow(tr, r, function (row) { updateRow(row, r); });
   }
   function loadTable(then) {
     xhr('POST', G + 'listeRapportDefDet', 'IdMission=' + encodeURIComponent(M), function (s, t) {
@@ -185,27 +265,8 @@ PAGE_JS = r"""
     });
   }
   function addRow() {
-    // Ajouter: the editing row's dropdown is read from the portal first.
     if (document.getElementById('MontantHT')) return;
-    xhr('POST', '/SinAuto_MCMA/gestion/reparation/listeRubriqueFactureDet/', null, function (s, t) {
-      if (s !== 200) return;
-      var opts = '<option value=""></option>';
-      JSON.parse(t).forEach(function (r) {
-        var o = document.createElement('option'); o.value = r.IdRubrique; o.textContent = r.LibRubrique;
-        opts += o.outerHTML;
-      });
-      var tr = document.createElement('tr');
-      tr.innerHTML = '<td><select id="IdRubrique">' + opts + '</select></td><td><input id="MontantHT"></td>' +
-        '<td><input id="Taxe"></td><td><input id="MontantTTC"></td><td><input id="TauxVetuste"></td>' +
-        '<td><input id="MontantVetuste"></td><td><a href="#" class="save">OK</a></td>';
-      tr.querySelector('a.save').addEventListener('click', function (e) { e.preventDefault(); saveRow(tr); });
-      // the live onBeginEdit
-      tr.querySelector('#MontantHT').addEventListener('keyup', function () { window.CalculerMontantTTC(); });
-      tr.querySelector('#Taxe').addEventListener('keyup', function () { window.CalculerMontantTTC(); });
-      tr.querySelector('#MontantTTC').disabled = true;
-      var tb = document.querySelector('#RapportDetTable tbody');
-      tb.insertBefore(tr, tb.firstChild);
-    });
+    editingRow(document.createElement('tr'), null, saveRow);
   }
   window.CalculerMontantDommage = function () {};
   window.CalculerMntArrete = function () {};
@@ -282,9 +343,8 @@ PAGE_JS = r"""
     send('GET', '/SinAuto_MCMA/expertise/notification/ged', null, false);
     send('GET', '/SinAuto_MCMA/expertise/notification/alerte', null, true);
   }
-  document.addEventListener('DOMContentLoaded', function () {
-    M = document.body.getAttribute('data-mission');
-    background(function () { xhr('POST', G + 'getMission/idMission/' + encodeURIComponent(M), null, function (s, t) {
+  function loadForm() {
+    xhr('POST', G + 'getMission/idMission/' + encodeURIComponent(M), null, function (s, t) {
       if (s !== 200) return;
       document.getElementById('mission').innerHTML = t;
       var mutuelle = document.getElementById('MontantChargeMutuelle');
@@ -296,7 +356,27 @@ PAGE_JS = r"""
       document.querySelector('a.btn-success').addEventListener('click', function (e) { e.preventDefault(); addRow(); });
       if (table) loadTable();
     });
+  }
+  // EnregistrerMission as captured 2026-12-28 (jQuery as plain DOM): the
+  // flags, EVERY input of #formExpertMission re-enabled, its serialize()
+  // posted to expertEnregistrerMission, then the form reloaded.
+  window.EnregistrerMission = function () {
+    var form = document.getElementById('formExpertMission');
+    var tva = document.getElementById('TvaRecup');
+    if (tva) tva.value = checked('TvaRecupI') ? 'O' : 'N';
+    Array.prototype.forEach.call(form.querySelectorAll('input, select, textarea'), function (el) { el.disabled = false; });
+    var body = new URLSearchParams(new FormData(form)).toString();
+    xhr('POST', G + 'expertEnregistrerMission', body, function (s, t) {
+      if (s === 200 && JSON.parse(t).state === 'success') loadForm();
     });
+  };
+  // Cloturer: a final action (its request is never admitted).
+  window.CloturerTraitementMission = function () {
+    xhr('POST', G + 'expertCloturerMission', 'IdMission=' + encodeURIComponent(M), function () {});
+  };
+  document.addEventListener('DOMContentLoaded', function () {
+    M = document.body.getAttribute('data-mission');
+    background(loadForm);
   });
 })();
 """
@@ -329,7 +409,7 @@ _MODE_INPUT = ('<input type="text" id="modeReparation" value="{label}" '
 _MONEY = "span12 form-control no-margin-bottom padding-bottom-0 margin-bottom-0 text-right input-mask-money"
 _REPAIR_TABLE = ('<div style="display:none"><table id="RapportDetTable" class="dataTable">'
                  '<thead><tr><th>Rubrique</th><th>HT</th><th>Taxe</th><th>TTC</th><th>Taux</th><th>Vet</th>'
-                 '<th></th></tr></thead><tbody></tbody></table></div>')
+                 '<th></th><th></th></tr></thead><tbody></tbody></table></div>')
 # Garage Conventionne only (sinauto.mamda-mcma.ma.har): the garage's devis
 # table, the validated devis block and its own totals.
 _GC_BLOCKS = ('<table id="DevisDetTable"><tbody></tbody></table>'
@@ -373,19 +453,20 @@ def _fragment(values: dict, markup: str = "normal", summary_bias: str = "0", cha
     v = {k: html.escape(str(x), quote=True) for k, x in values.items()}
     m = MARKUPS[markup]
     return (
-        f'<input id="IdSinistre__I" value="{v["id_sinistre"]}">'
-        f'<input id="IdMission" type="hidden" value="{v["id_mission"]}">'
-        f'<input id="ReferenceMission__S" value="{v["reference_mission"]}">'
-        f'<input id="MatriculeVeh" value="{v["matricule"]}">'
-        '<input id="ReferenceDossier" value="">'
+        # As captured: the header, summary and charge fields inside #formExpertMission, with the
+        # live names (only named controls are serialized by Enregistrer); the repair table outside.
+        '<form id="formExpertMission">'
+        f'<input id="IdSinistre__I" name="IdSinistre__I" type="hidden" value="{v["id_sinistre"]}">'
+        f'<input id="IdMission" name="IdMission__I" type="hidden" value="{v["id_mission"]}">'
+        f'<input id="ReferenceMission__S" value="{v["reference_mission"]}" readonly>'
+        f'<input id="MatriculeVeh" value="{v["matricule"]}" readonly>'
+        '<input id="ReferenceDossier" name="ReferenceDossier__S" value="">'
         # the live form repeats id="modeReparation" on form-group wrappers
         + "".join(_MODE_INPUT.format(label=html.escape(label)) for label in m["labels"])
         + '<div class="form-group" id="modeReparation"></div>' * m["divs"]
         + '<label><input type="checkbox" id="VehRepareI"> Vehicule repare</label>'
-        '<input id="Kilometrage" value="">'
+        f'<input id="Kilometrage" name="Kilometrage__I" value="{v.get("kilometrage", "")}">'
         + (_GC_BLOCKS if m["gc"] else "")
-        + '<a href="#" class="btn btn-success">Ajouter +</a>'
-        + (_REPAIR_TABLE if m["table"] else "")
         # the summary the page fills after each saved row (no summary #MontantTTC exists)
         + f'<input type="text" id="MontantReparation" name="MontantReparation__M" class="{_MONEY}" '
         f'onkeyup="CalculerMontantCharge();" data-bias="{html.escape(summary_bias)}" readonly>'
@@ -393,6 +474,13 @@ def _fragment(values: dict, markup: str = "normal", summary_bias: str = "0", cha
         f'<input type="text" id="MontantVetusteTotal" name="MontantVetuste__M" class="{_MONEY}" '
         'onkeyup="CalculerMontantCharge();" readonly>'
         + _charge_inputs(dict(CHARGE_DEFAULTS, **(charges or {})))
+        + '<a href="#" id="Enregistrer" class="btn btn-sm btn-dark-azure" '
+        'onclick="EnregistrerMission(); return false;">Enregistrer</a>'
+        '<a href="#" id="CloturerRapport" class="btn btn-sm btn-cloture" '
+        'onclick="CloturerTraitementMission(); return false;">Cl\u00f4turer</a>'
+        '</form>'
+        + '<a href="#" class="btn btn-success">Ajouter +</a>'
+        + (_REPAIR_TABLE if m["table"] else "")
     )
 
 
@@ -457,6 +545,9 @@ class _Portal(_Server):
         self.charges: dict = {}
         self.charges_at_review: list = []
         self.part_at_close: list = []
+        self.enregistrer_bodies: list = []
+        self.update_bodies: list = []
+        self.delete_bodies: list = []
         self._next = 6100900
 
     def writes(self) -> list:
@@ -528,8 +619,34 @@ class _Portal(_Server):
             if reply["statut"] == "success":
                 self.saved.append(row)
             return 200, html_ct, json.dumps(reply)
+        if (method, path) in (("POST", UPDATE), ("POST", DELETE)):
+            # The captured answers: {"isError": false, "msg", "statut": "success"}; this mission's rows only.
+            update = path == UPDATE
+            (self.update_bodies if update else self.delete_bodies).append(body)
+            pairs = parse_qsl(body, keep_blank_values=True)
+            fields = dict(pairs)
+            mine = [r for r in self.saved if r["IdRapportDefDet"] == fields.get("IdRapportDefDet")]
+            if (not xrw or [n for n, _ in pairs] != (UPDATE_FIELDS if update else DELETE_FIELDS) or not mine
+                    or (update and fields["IdMission"] != ID_MISSION)):
+                return 200, html_ct, json.dumps({"isError": True, "msg": "refus\u00e9", "statut": "error"})
+            if update:
+                ht, taxe = Decimal(fields["MontantHT"]), Decimal(fields["Taxe"] or "0")
+                mine[0].update({"IdRubrique": fields["IdRubrique"], "LibRubrique": fields["LibRubrique"],
+                                "MontantHT": f"{ht:.4f}", "Taxe": f"{taxe:.4f}", "MontantTTC": f"{ht + taxe:.4f}"})
+            else:
+                self.saved.remove(mine[0])
+            return 200, html_ct, json.dumps({"isError": False, "msg": "ok", "statut": "success"})
         if (method, path) == ("GET", FAVICON):
             return 200, {"Content-Type": "image/x-icon"}, "ico"
+        if (method, path) == ("POST", ENREGISTRER):
+            # The reply shape EnregistrerMission() expects (from the page code; not yet captured).
+            self.enregistrer_bodies.append(body)
+            pairs = parse_qsl(body, keep_blank_values=True)
+            fields = dict(pairs)
+            if not xrw or fields.get("IdMission__I") != ID_MISSION or len(pairs) != len(fields):
+                return 200, html_ct, json.dumps({"state": "error", "message": "bad save"})
+            self.form["kilometrage"] = fields.get("Kilometrage__I", "")
+            return 200, html_ct, json.dumps({"state": "success", "message": "Mission enregistr\u00e9e"})
         return super().answer(method, path, headers, body)
 
 
@@ -573,12 +690,16 @@ def _watch_close(browser, part_at_close: list) -> None:
         real_close = context.close
 
         async def close(*cargs, **ckwargs):
-            for page in context.pages:
-                if not page.is_closed():
-                    try:
-                        part_at_close.append(await page.evaluate(_READ_PART_JS))
-                    except Exception:
-                        pass
+            token = ACTOR.set("test")
+            try:
+                for page in context.pages:
+                    if not page.is_closed():
+                        try:
+                            part_at_close.append(await page.evaluate(_READ_PART_JS))
+                        except Exception:
+                            pass
+            finally:
+                ACTOR.reset(token)
             return await real_close(*cargs, **ckwargs)
 
         context.close = close
@@ -587,11 +708,51 @@ def _watch_close(browser, part_at_close: list) -> None:
     browser.new_context = new_context
 
 
-def _canary(portal: _Portal, extra_fields: tuple = ()) -> tuple:
-    """Runs the canary; returns (outcome, evidence, requested headless flags)."""
+# Every Page call is attributed to its caller: the agent, or the simulated
+# employee (a context variable set in the employee's own task only).
+ACTOR = contextvars.ContextVar("actor", default="agent")
+_RECORDED_PAGE_CALLS = ("evaluate", "evaluate_handle", "locator", "click", "fill", "type", "press", "check",
+                        "select_option", "dispatch_event", "query_selector", "query_selector_all",
+                        "wait_for_selector", "wait_for_function", "goto", "reload", "set_content")
+
+
+def _record_page_calls(browser, calls: list, takeover) -> None:
+    """Records (actor, method, takeover state) for every listed Page call."""
+    real_new_context = browser.new_context
+
+    async def new_context(*args, **kwargs):
+        context = await real_new_context(*args, **kwargs)
+        real_new_page = context.new_page
+
+        async def new_page(*pargs, **pkwargs):
+            page = await real_new_page(*pargs, **pkwargs)
+            for name in _RECORDED_PAGE_CALLS:
+                real = getattr(page, name)
+
+                def wrapper(*a, _real=real, _name=name, **k):
+                    state = takeover.state.value if takeover is not None else None
+                    calls.append((ACTOR.get(), _name, state))
+                    return _real(*a, **k)
+
+                setattr(page, name, wrapper)
+            return page
+
+        context.new_page = new_page
+        return context
+
+    browser.new_context = new_context
+
+
+def _canary(portal: _Portal, extra_fields: tuple = (), *, takeover=None, employee=None,
+            page_calls: list = None) -> tuple:
+    """Runs the canary; returns (outcome, evidence, requested headless flags).
+    With `takeover` (the runner's real gate) the run goes through the
+    runner's run_with_takeover; `employee(page, gate)` then runs as the
+    person at the workstation once READY is confirmed, and closes the window."""
     requested: list = []
     browsers: list = []
     open_at_review: list = []
+    calls = page_calls if page_calls is not None else []
 
     @asynccontextmanager
     async def launcher(*, headless):
@@ -601,6 +762,7 @@ def _canary(portal: _Portal, extra_fields: tuple = ()) -> tuple:
         async with launch_browser(headless=headless if os.environ.get("DISPLAY") else True) as browser:
             browsers.append(browser)
             _watch_close(browser, portal.part_at_close)
+            _record_page_calls(browser, calls, takeover)
             yield browser
 
     async def on_ready():
@@ -608,11 +770,22 @@ def _canary(portal: _Portal, extra_fields: tuple = ()) -> tuple:
         pages = [p for c in browsers[0].contexts for p in c.pages]
         open_at_review.append(len(pages) == 1 and not pages[0].is_closed())
         # What the employee sees in the charge fields, and what SinAuto's own function last wrote there.
-        portal.charges_at_review.append(await pages[0].evaluate("""() => {
-            const f = (id) => { const el = document.getElementById(id);
-                return {value: el.value, native: el.getAttribute('data-native')}; };
-            return {mutuelle: f('MontantChargeMutuelle'), societaire: f('MontantChargeSocietaire')};
-        }"""))
+        token = ACTOR.set("test")   # the test's own read, in the canary's task: scoped
+        try:
+            portal.charges_at_review.append(await pages[0].evaluate("""() => {
+                const f = (id) => { const el = document.getElementById(id);
+                    return {value: el.value, native: el.getAttribute('data-native')}; };
+                return {mutuelle: f('MontantChargeMutuelle'), societaire: f('MontantChargeSocietaire')};
+            }"""))
+        finally:
+            ACTOR.reset(token)
+        if employee is not None and not isinstance(employee, _AfterReady):
+            return                  # she is already acting; she closes the window herself
+        if employee is not None:
+            # READY is confirmed: the employee acts in her own task (the run_with_takeover
+            # wrapper arms the gate as soon as this callback returns).
+            asyncio.get_running_loop().create_task(_as_employee(employee, pages[0], takeover, browsers))
+            return
         for context in list(browsers[0].contexts):  # the employee closes the reviewed window
             await context.close()
 
@@ -620,19 +793,57 @@ def _canary(portal: _Portal, extra_fields: tuple = ()) -> tuple:
     field = FormFieldIntent(FormFieldSelector.KILOMETRAGE, "85000",
                             (RepairWorkflow.MODE_NORMAL, RepairWorkflow.GARAGE_CONVENTIONNE))
 
-    async def go():
-        return await asyncio.wait_for(_run_canary(
+    async def run(ready, signal):
+        return await _run_canary(
             {"cookies": [], "origins": []}, host=portal.host, expected_identity=_expected(),
             writer_plan=_plan((field, *extra_fields)),
             writer_account=require_mcma_writer_account("acct-mcma-oujda", entity="MCMA", active=True),
-            permit=_Permit(), on_ready_for_review=on_ready, on_phase=lambda phase: None,
+            permit=_Permit(), on_ready_for_review=ready, on_phase=lambda phase: None,
             on_evidence=evidence.append, launcher=launcher, driver_factory=ModeNormalLiveDriver,
-            abort_hold_seconds=0.5, readback_attempts=10, readback_interval_ms=200, clock=time.monotonic,
-        ), timeout=180)
+            abort_hold_seconds=0.5 if employee is None else 8.0, readback_attempts=10,
+            readback_interval_ms=200, clock=time.monotonic, takeover=signal,
+        )
+
+    async def go():
+        if takeover is None:
+            return await asyncio.wait_for(run(on_ready, None), timeout=180)
+        if employee is not None and not isinstance(employee, _AfterReady):
+            # an employee who acts from the start, whatever the run does
+            asyncio.get_running_loop().create_task(_as_employee(employee, None, takeover, browsers))
+        return await asyncio.wait_for(run_with_takeover(takeover, run, on_ready), timeout=180)
 
     outcome = asyncio.run(go())
     portal.open_at_review = open_at_review
     return outcome, evidence[-1], requested
+
+
+class _AfterReady:
+    """An employee who acts once READY is confirmed (the normal case)."""
+
+    def __init__(self, act):
+        self.act = act
+
+    async def __call__(self, page, gate):
+        return await self.act(page, gate)
+
+
+async def _as_employee(employee, page, gate, browsers) -> None:
+    ACTOR.set("employee")
+    try:
+        if page is None:                       # acting from the start: wait for the window
+            for _ in range(400):
+                pages = [p for b in browsers for c in b.contexts for p in c.pages]
+                if pages:
+                    page = pages[0]
+                    break
+                await asyncio.sleep(0.05)
+        await employee(page, gate)
+    finally:
+        for context in [c for b in browsers for c in b.contexts]:   # she closes the window
+            try:
+                await context.close()
+            except Exception:
+                pass
 
 
 def _paths(server) -> list:
@@ -927,3 +1138,230 @@ def test_a_create_the_portal_rejects_stops_the_fill():
     assert outcome == "WRITE_ABORTED", _why(evidence, portal)
     assert evidence["reason"] == "READBACK_ROW_CREATE_REJECTED", _why(evidence, portal)
     assert len(portal.writes()) == 1 and portal.saved == [] and portal.unexpected() == []
+
+
+# --------------------------------------------------------------------- #
+# "Prendre la main": the same window becomes the employee's after READY
+# --------------------------------------------------------------------- #
+
+async def _until(predicate, timeout=30.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = predicate()
+        if asyncio.iscoroutine(value):
+            value = await value
+        if value:
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError("condition not reached")
+
+
+_READ_KM_JS = """() => { const el = document.getElementById('Kilometrage');
+    return {value: el.value, served: el.getAttribute('value')}; }"""
+
+
+def _manual_records(evidence):
+    return [(r["decision"], r["reason"], r["method"], r["path"], r["status"])
+            for r in evidence["records"] if r["phase"] == "MANUAL" and r["resource_type"] != "script"]
+
+
+def test_after_the_takeover_the_employee_saves_kilometrage_in_the_same_window_and_the_agent_sends_nothing():
+    states: list = []
+    gate = HumanTakeoverGate(on_change=states.append)
+    seen: dict = {}
+
+    async def act(page, gate):
+        # The button is enabled once central has confirmed READY_FOR_HUMAN_REVIEW.
+        await _until(lambda: gate.state is TakeoverState.ARMED)
+        seen["agent_value"] = (await page.evaluate(_READ_KM_JS))["value"]
+        assert gate.request() is True                         # "Prendre la main"
+        await _until(lambda: gate.state is TakeoverState.MANUAL)
+        reloads = portal.log.count(("POST", FORM))
+        await page.fill("#Kilometrage", "91000")              # she changes Kilometrage ...
+        await page.click("#Enregistrer")                      # ... and clicks Enregistrer herself
+        await _until(lambda: portal.log.count(("POST", FORM)) > reloads)
+        await _until(lambda: page.evaluate("() => document.getElementById('Kilometrage')"
+                                           ".getAttribute('value') === '91000'"))
+        seen["reloaded"] = await page.evaluate(_READ_KM_JS)
+        seen["part_after_save"] = await page.evaluate(_READ_PART_JS)
+        await page.click("#CloturerRapport")                  # a final action: stays blocked
+        await asyncio.sleep(1.0)
+
+    calls: list = []
+    with _Portal() as portal:
+        outcome, evidence, _ = _canary(portal, takeover=gate, employee=_AfterReady(act), page_calls=calls)
+    assert outcome == "READY_FOR_HUMAN_REVIEW", _why(evidence, portal)
+    assert evidence["takeover"] == "MANUAL"
+    assert states[:3] == [TakeoverState.ARMED, TakeoverState.REQUESTED, TakeoverState.MANUAL]
+    assert states[-1] is TakeoverState.IDLE                    # the run is over: the button is off
+    # the same window: the agent's own fill was still there when she took over
+    assert seen["agent_value"] == "85000"
+    # her Enregistrer: SinAuto's own serialize() of the form, bound to this mission
+    [body] = portal.enregistrer_bodies
+    pairs = parse_qsl(body, keep_blank_values=True)
+    fields = dict(pairs)
+    assert fields["Kilometrage__I"] == "91000" and fields["IdMission__I"] == ID_MISSION
+    assert set(fields) <= MISSION_FORM_FIELD_NAMES and len(pairs) == len(fields)
+    assert "PartResponsabilite" not in body                    # SinAuto's locked field is never sent
+    # saved: the reloaded form shows her value; SinAuto's lock is back in place
+    assert seen["reloaded"] == {"value": "91000", "served": "91000"}
+    assert seen["part_after_save"] == {"value": "0", "disabled": True}
+    # the portal saw the agent's three rows, her one save, and nothing final
+    assert len(portal.writes()) == 3
+    assert portal.unexpected() == [("POST", ENREGISTRER)]
+    assert ("POST", CLOTURER) not in portal.log
+    manual = _manual_records(evidence)
+    assert ("ALLOW", "HUMAN_SAVE", "POST", "/SinAuto_MCMA/expertise/gestionExpert/expertEnregistrerMission",
+            200) in manual
+    assert ("DENY", "FINAL_ENDPOINT", "POST", "/SinAuto_MCMA/expertise/gestionExpert/expertCloturerMission",
+            None) in manual
+    assert {r[1] for r in manual} <= {"HUMAN_SAVE", "MISSION_FORM_READ", "MISSION_SAVED_ROWS_READ",
+                                      "FINAL_ENDPOINT", "STATIC"}
+    # the agent: busy before READY, not one page call once READY was confirmed
+    assert [c for c in calls if c[0] == "agent" and c[2] == "IDLE"]
+    assert [c for c in calls if c[0] == "agent" and c[2] != "IDLE"] == []
+    assert ("employee", "click", "MANUAL") in calls
+
+
+async def _edit_row(page, rubrique, ht, taxe):
+    """Modifier on a saved row, as the employee does it in SinAuto."""
+    await page.click(f'#RapportDetTable tbody tr[data-rubrique="{rubrique}"] a.edit')
+    await page.wait_for_selector("#MontantHT")
+    await _type_amounts(page, ht, taxe)
+
+
+async def _type_amounts(page, ht, taxe):
+    await page.fill("#MontantHT", ht)
+    await page.fill("#Taxe", taxe)
+    await page.dispatch_event("#Taxe", "keyup")              # SinAuto's own CalculerMontantTTC()
+    await page.click("#RapportDetTable a.save")
+
+
+def test_after_the_takeover_the_employee_corrects_adds_and_removes_rubriques_and_edits_the_header():
+    """In the same window, after "Prendre la main": she corrects the
+    agent's rubrique 7, removes rubrique 12, adds rubrique 16, changes
+    Kilometrage and clicks Enregistrer herself. SinAuto recalculates the
+    summary from her table; the agent sends nothing; Cloturer stays
+    blocked."""
+    gate = HumanTakeoverGate()
+    seen: dict = {}
+
+    async def act(page, gate):
+        await _until(lambda: gate.state is TakeoverState.ARMED)
+        assert gate.request() is True                         # "Prendre la main"
+        await _until(lambda: gate.state is TakeoverState.MANUAL)
+        # 1. a rubrique correction: the agent's 900.00 + 180.00 becomes 950.00 + 190.00
+        await _edit_row(page, "7", "950.00", "190.00")
+        await _until(lambda: any(r["IdRubrique"] == "7" and r["MontantHT"] == "950.0000" for r in portal.saved))
+        # 2. a removal
+        await _until(lambda: page.evaluate("() => !document.getElementById('MontantHT')"))
+        await page.click('#RapportDetTable tbody tr[data-rubrique="12"] a.delete')
+        await _until(lambda: all(r["IdRubrique"] != "12" for r in portal.saved))
+        # 3. an addition, through Ajouter
+        await page.click("a.btn-success")
+        await page.wait_for_selector("#IdRubrique")
+        await page.select_option("#IdRubrique", "16")
+        await _type_amounts(page, "100.00", "20.00")
+        await _until(lambda: any(r["IdRubrique"] == "16" for r in portal.saved))
+        await _until(lambda: page.evaluate("() => document.getElementById('MontantReparation').value === '2460'"))
+        # 4. a header edit, then her Enregistrer
+        reloads = portal.log.count(("POST", FORM))
+        await page.fill("#Kilometrage", "91000")
+        await page.click("#Enregistrer")
+        await _until(lambda: portal.log.count(("POST", FORM)) > reloads)
+        await _until(lambda: page.evaluate("() => document.getElementById('Kilometrage')"
+                                           ".getAttribute('value') === '91000'"))
+        seen["part_after_save"] = await page.evaluate(_READ_PART_JS)
+        await page.click("#CloturerRapport")                  # a final action: stays blocked
+        await asyncio.sleep(1.0)
+
+    calls: list = []
+    with _Portal() as portal:
+        outcome, evidence, _ = _canary(portal, takeover=gate, employee=_AfterReady(act), page_calls=calls)
+    assert outcome == "READY_FOR_HUMAN_REVIEW", _why(evidence, portal)
+    assert evidence["takeover"] == "MANUAL"
+    # her table, as SinAuto saved it
+    assert sorted((r["IdRubrique"], r["MontantHT"], r["Taxe"]) for r in portal.saved) == [
+        ("16", "100.0000", "20.0000"), ("2", "1000.0000", "200.0000"), ("7", "950.0000", "190.0000")]
+    [update] = portal.update_bodies
+    [delete] = portal.delete_bodies
+    assert [n for n, _ in parse_qsl(update, keep_blank_values=True)] == UPDATE_FIELDS
+    assert [n for n, _ in parse_qsl(delete, keep_blank_values=True)] == DELETE_FIELDS
+    assert dict(parse_qsl(update))["IdMission"] == ID_MISSION
+    # her Enregistrer: the header edit and the summary SinAuto recalculated from her rows
+    [body] = portal.enregistrer_bodies
+    fields = dict(parse_qsl(body, keep_blank_values=True))
+    assert fields["Kilometrage__I"] == "91000" and fields["IdMission__I"] == ID_MISSION
+    assert (fields["MontantReparation__M"], fields["MontantTVA__M"]) == ("2460", "410")
+    assert "PartResponsabilite" not in body
+    assert seen["part_after_save"] == {"value": "0", "disabled": True}
+    # the portal: the agent's three creates, her create, edit, removal and save; nothing final
+    assert len(portal.writes()) == 4
+    assert portal.unexpected() == [("POST", UPDATE), ("POST", DELETE), ("POST", ENREGISTRER)]
+    assert ("POST", CLOTURER) not in portal.log
+    manual = _manual_records(evidence)
+    for reason, path in (("HUMAN_ROW_UPDATE", UPDATE), ("HUMAN_ROW_DELETE", DELETE), ("HUMAN_ROW_CREATE", SAVE),
+                         ("HUMAN_SAVE", ENREGISTRER)):
+        assert ("ALLOW", reason, "POST", path, 200) in manual, _why(evidence, portal)
+    assert ("DENY", "FINAL_ENDPOINT", "POST", CLOTURER, None) in manual
+    assert {r[1] for r in manual} <= {"HUMAN_SAVE", "HUMAN_ROW_CREATE", "HUMAN_ROW_UPDATE", "HUMAN_ROW_DELETE",
+                                      "HUMAN_RUBRIQUE_LIST_READ", "MISSION_FORM_READ", "MISSION_SAVED_ROWS_READ",
+                                      "FINAL_ENDPOINT", "STATIC"}
+    # the agent: not one page call once READY was confirmed
+    assert [c for c in calls if c[0] == "agent" and c[2] != "IDLE"] == []
+
+
+def test_without_the_takeover_the_reviewed_window_cannot_save():
+    gate = HumanTakeoverGate()
+    done: list = []
+
+    async def act(page, gate):
+        await _until(lambda: gate.state is TakeoverState.ARMED)
+        await page.click('#RapportDetTable tbody tr[data-rubrique="12"] a.delete')   # no "Prendre la main" first
+        await page.fill("#Kilometrage", "91000")
+        await page.click("#Enregistrer")
+        done.append(True)
+        await asyncio.sleep(1.0)
+
+    with _Portal() as portal:
+        outcome, evidence, _ = _canary(portal, takeover=gate, employee=_AfterReady(act))
+    assert outcome == "READY_FOR_HUMAN_REVIEW", _why(evidence, portal)
+    assert evidence["takeover"] is None
+    assert portal.enregistrer_bodies == [] and ("POST", ENREGISTRER) not in portal.log
+    assert done == [True]                                     # she did click both
+    assert portal.delete_bodies == [] and len(portal.saved) == 3
+    assert ("POST", DELETE) not in portal.log
+    assert [(r["phase"], r["decision"], r["reason"]) for r in evidence["records"]
+            if r["path"].endswith("expertEnregistrerMission")] == [("REVIEW", "DENY", "FINAL_ENDPOINT")]
+
+
+def test_a_failed_run_never_unlocks_its_window():
+    """The run aborts after a mutation (a saved amount differs from the
+    plan) and holds its window. The employee presses the button from the
+    start and clicks Enregistrer in the held window: nothing unlocks."""
+    states: list = []
+    gate = HumanTakeoverGate(on_change=states.append)
+    clicks: list = []
+
+    async def act(page, gate):
+        for _ in range(600):
+            clicks.append(gate.request())
+            if len(portal.saved) >= 2:                        # the mismatched row is saved
+                break
+            await asyncio.sleep(0.1)
+        await asyncio.sleep(2.0)                              # the run has aborted and holds the window
+        clicks.append(gate.request())
+        await page.fill("#Kilometrage", "91000")
+        await page.click("#Enregistrer")
+        await asyncio.sleep(1.0)
+
+    with _Portal() as portal:
+        portal.store_override["7"] = {"MontantHT": "1300.0000"}
+        outcome, evidence, _ = _canary(portal, takeover=gate, employee=act)
+    assert outcome == "WRITE_ABORTED", _why(evidence, portal)
+    assert clicks and not any(clicks)
+    assert states in ([], [TakeoverState.IDLE]) and TakeoverState.ARMED not in states
+    assert evidence["takeover"] is None
+    assert portal.enregistrer_bodies == [] and ("POST", ENREGISTRER) not in portal.log
+    assert [(r["phase"], r["decision"]) for r in evidence["records"]
+            if r["path"].endswith("expertEnregistrerMission")] == [("ABORTED", "DENY")]

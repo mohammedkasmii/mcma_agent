@@ -20,15 +20,26 @@ What the capture showed, per added row:
   3. POST .../gestionExpert/listeRapportDefDet (IdMission) -> the table
      reload (already sinauto_contracts.mission_saved_rows_contract).
 
-The capture also showed updateRapportDefDet and deleteRapportDefDet.
-Neither is declared here: the canary starts from an empty table and only
-ever creates, so both stay denied by default.
+The same capture showed a row edited and removed:
+
+  4. POST .../gestionExpert/updateRapportDefDet, urlencoded, exactly the
+     nine fields of ROW_UPDATE_BODY_FIELDS (IdMission included), the
+     IdRapportDefDet of a row in the mission's table -> 200
+     {"isError": false, "msg": ..., "statut": "success"}, then the
+     table reload;
+  5. POST .../gestionExpert/deleteRapportDefDet, urlencoded, exactly the
+     eight fields of ROW_DELETE_BODY_FIELDS (NO IdMission), the
+     IdRapportDefDet of a row in the mission's table -> the same answer.
 
 Nothing here authorizes a request by itself. The canary policy
-(mcma.portal.canary_network) admits a create only inside the one row
-window the adapter opened for one planned row, and only when every bound
-value -- mission, rubrique, label, amounts, an empty row id -- equals the
-plan; mcma.portal.writer and every other EXECUTE path never import this.
+(mcma.portal.canary_network) admits the AGENT's create only inside the
+one row window the adapter opened for one planned row, and only when
+every bound value -- mission, rubrique, label, amounts, an empty row id --
+equals the plan. The agent never updates or deletes a row. Only after the
+employee's "Prendre la main" (MANUAL) does the policy admit her own
+creates, updates and deletes, each bound to the verified mission and its
+own table. mcma.portal.writer and every other EXECUTE path never import
+this.
 """
 
 from __future__ import annotations
@@ -47,6 +58,20 @@ ROW_CREATE_BODY_FIELDS: tuple[str, ...] = (
     "TauxVetuste", "MontantVetuste", "edit", "delete", "IdMission",
 )
 ROW_CREATE_SUCCESS_STATUT = "success"
+
+ROW_UPDATE_ROUTE = f"{MCMA_BASE}/expertise/gestionExpert/updateRapportDefDet"
+ROW_UPDATE_OPERATION = "mode_normal_row_update"
+ROW_UPDATE_BODY_FIELDS: tuple[str, ...] = (
+    "IdRapportDefDet", "IdRubrique", "LibRubrique", "MontantHT", "Taxe", "MontantTTC",
+    "TauxVetuste", "MontantVetuste", "IdMission",
+)
+
+ROW_DELETE_ROUTE = f"{MCMA_BASE}/expertise/gestionExpert/deleteRapportDefDet"
+ROW_DELETE_OPERATION = "mode_normal_row_delete"
+ROW_DELETE_BODY_FIELDS: tuple[str, ...] = (
+    "IdRapportDefDet", "IdRubrique", "LibRubrique", "MontantHT", "Taxe", "MontantTTC",
+    "TauxVetuste", "MontantVetuste",
+)
 
 # The portal's own dropdown labels (listeRubriqueFactureDet), normalized,
 # for the rubriques the canary may write (mcma.domain.rubriques'
@@ -82,3 +107,22 @@ def row_create_contract(host: str) -> RouteContract:
         content_type="application/x-www-form-urlencoded", body_fields=frozenset(ROW_CREATE_BODY_FIELDS),
         capability="write", operation_type=ROW_CREATE_OPERATION, workflow="MODE_NORMAL",
     )
+
+
+def _row_change_contract(host: str, route: str, fields: tuple, operation: str) -> RouteContract:
+    host = sinauto_allowed_host(host)
+    return RouteContract(
+        host=host, route=route, method="POST", query_fields=frozenset(),
+        content_type="application/x-www-form-urlencoded", body_fields=frozenset(fields),
+        capability="write", operation_type=operation, workflow="MODE_NORMAL",
+    )
+
+
+def row_update_contract(host: str) -> RouteContract:
+    """The employee's own row edit, in MANUAL only. Field NAMES only."""
+    return _row_change_contract(host, ROW_UPDATE_ROUTE, ROW_UPDATE_BODY_FIELDS, ROW_UPDATE_OPERATION)
+
+
+def row_delete_contract(host: str) -> RouteContract:
+    """The employee's own row removal, in MANUAL only. Field NAMES only."""
+    return _row_change_contract(host, ROW_DELETE_ROUTE, ROW_DELETE_BODY_FIELDS, ROW_DELETE_OPERATION)

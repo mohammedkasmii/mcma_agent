@@ -372,7 +372,8 @@ class PolicyDecision:
     # browser is given INERT_SEARCH_HTML instead of the page.
     inert: bool = False
     # The policy wants the answer's text (note_body(token, text)) before the
-    # browser gets it unchanged -- the canary's row create only.
+    # browser gets it unchanged -- the canary's row creates and its table
+    # reloads only.
     capture_body: bool = False
 
 

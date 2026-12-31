@@ -309,7 +309,7 @@ describe("execution planning that stops before writing", () => {
     renderAppAt(runPath(A, EXECUTION_JOB_WIRE.job_id));
 
     expect(
-      await screen.findByText("Remplissage terminé. Vérifiez les saisies dans cette fenêtre de consultation. Pour modifier ou enregistrer le dossier, ouvrez la même mission dans votre navigateur SinAuto habituel."),
+      await screen.findByText("Remplissage terminé. Vérifiez les saisies dans la fenêtre SinAuto ouverte par l'agent. Pour modifier ou enregistrer le dossier, cliquez sur « Prendre la main » dans l'agent du poste : la même fenêtre devient la vôtre, vous pouvez modifier les champs et les rubriques, puis cliquer vous-même sur Enregistrer."),
     ).toBeInTheDocument();
     expect(screen.queryByText(/L'agent remplira la mission ouverte/)).toBeNull();
   });

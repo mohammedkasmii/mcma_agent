@@ -67,9 +67,30 @@ mutation, IDENTITY_FAILED):
                response must say success and name the new row id, which
                the adapter then requires in the reloaded table. At most
                ROW_WINDOW_MAX_SECONDS long; any other request is denied.
-               updateRapportDefDet and deleteRapportDefDet are never
-               admitted.
+               The agent never sends updateRapportDefDet or
+               deleteRapportDefDet.
   REVIEW       after READY_FOR_HUMAN_REVIEW: same-host static GETs only.
+  MANUAL       after the employee's "Prendre la main" in the runner
+               (enter_manual, from a clean REVIEW only; one way). The
+               agent no longer acts in the window. Admitted: same-host
+               static GETs, the mission page's own reads for the
+               candidate, and what the employee herself does in it:
+                 - the rubrique dropdown read, as often as she opens it;
+                 - her own rubriques (HUMAN_ROW_CREATE/UPDATE/DELETE), in
+                   the captured shapes: a create with IdMission equal to
+                   the candidate and an empty row id; an update with
+                   IdMission equal to the candidate, and an update or a
+                   delete only of a row id that this mission's last good
+                   table reload (or her own create) named. Her rubriques
+                   and amounts are SinAuto's to check, not the agent's;
+                 - her own Enregistrer (HUMAN_SAVE: SinAuto's
+                   EnregistrerMission() post of #formExpertMission,
+                   urlencoded, X-Requested-With, only the captured form's
+                   field names, IdMission__I and IdSinistre__I equal to
+                   the candidate).
+               Everything else -- Valider, Soumettre, Cloturer, GED, any
+               other mission or row, the charge-split paths -- stays
+               denied.
   ABORTED      deny everything.
 
 Native calculation never gets a window: it runs in MISSION, so any
@@ -103,8 +124,12 @@ from mcma.portal.final_endpoints import is_permanently_blocked
 from mcma.portal.mode_normal_row_contracts import (
     ROW_CREATE_BODY_FIELDS,
     ROW_CREATE_SUCCESS_STATUT,
+    ROW_DELETE_BODY_FIELDS,
     ROW_LABEL_KEYS,
+    ROW_UPDATE_BODY_FIELDS,
     row_create_contract,
+    row_delete_contract,
+    row_update_contract,
     rubrique_list_contract,
 )
 from mcma.portal.sinauto_contracts import (
@@ -164,8 +189,41 @@ _FINAL_ACTION_PATH_MARKERS = ("enregistrer", "valider", "soumettre", "soumission
 _FINAL_ACTION_SEGMENTS = frozenset({"ged"})
 FINAL_ACTION = "FINAL_ACTION"
 
+# The employee's own Enregistrer, in MANUAL only. Read from the captured
+# mission page (2026-12-28): EnregistrerMission() re-enables every input of
+# #formExpertMission and $.post()s its serialize() to this path, then
+# reloads getMission. Its request itself has not been captured yet.
+HUMAN_SAVE_PATH = "/SinAuto_MCMA/expertise/gestionExpert/expertEnregistrerMission"
+HUMAN_SAVE = "HUMAN_SAVE"
+HUMAN_SAVE_MAX_BODY_CHARS = 16384
+# The NAMED controls of the captured #formExpertMission -- the only names
+# serialize() can send (the locked PartResponsabilite select has no name).
+MISSION_FORM_FIELD_NAMES = frozenset({
+    "ReferenceDossier__S", "IdSinistre__I", "IdMission__I", "DateRdvSoc__DA", "HeureRdv__S",
+    "DateMECVeh__DA", "Kilometrage__I", "DateDevis__DA", "DateValDevis__DA", "Depasse20000__S",
+    "AccordAdverse__S", "MotifDesaccord__S", "VehReforme__S", "NbreJourImmobilisation__I",
+    "HeureFinTravaux__S", "TvaRecup__S", "RappCarence__S", "MontantReparation__M", "MontantTVA__M",
+    "MontantVetuste__M", "MontantFranchise__M", "MontantRemise__M", "MontantChargeSocietaire__M",
+    "MontantChargeMutuelle__M", "IsConfirmMTACM__S", "TypeReforme__S", "ValeurVenaleEstime__M",
+    "Epaviste__S", "OffreEpave__M", "TelEpaviste__S", "ValeurVenale__M", "MontantEpave__M",
+    "MontantDommage__M", "ObservationMission__S",
+})
+
+# The employee's own rubriques, in MANUAL only (captured shapes, ma4).
+HUMAN_RUBRIQUE_LIST_READ = "HUMAN_RUBRIQUE_LIST_READ"
+HUMAN_ROW_CREATE = "HUMAN_ROW_CREATE"
+HUMAN_ROW_UPDATE = "HUMAN_ROW_UPDATE"
+HUMAN_ROW_DELETE = "HUMAN_ROW_DELETE"
+HUMAN_ROW_MAX_BODY_CHARS = 4096
+# The table reload's answer is read for its row ids only (never kept).
+MISSION_SAVED_ROWS_READ = "MISSION_SAVED_ROWS_READ"
+SAVED_ROWS_RESPONSE_MAX_CHARS = 262144
+MAX_MISSION_ROWS = 200
+
 ROW_CREATE = "ROW_CREATE"
 RUBRIQUE_LIST_READ = "RUBRIQUE_LIST_READ"
+# Admitted requests whose answer the policy reads (note_body).
+_CAPTURED_ANSWERS = frozenset({ROW_CREATE, MISSION_SAVED_ROWS_READ, HUMAN_ROW_CREATE})
 ROW_CREATE_RESPONSE_MAX_CHARS = 4096
 _ROW_ID = re.compile(r"^[0-9]{1,12}$")
 _PLAIN_AMOUNT = re.compile(r"^[0-9]{1,12}(\.[0-9]{1,4})?$")
@@ -241,6 +299,29 @@ def parse_row_create_response(text: object) -> tuple:
     return row_id, None
 
 
+def parse_saved_row_ids(text: object) -> Optional[frozenset]:
+    """The row ids of a listeRapportDefDet answer ({"aaData": [{
+    "IdRapportDefDet": ...}, ...]}), or None when it is not exactly that."""
+    if not isinstance(text, str) or len(text) > SAVED_ROWS_RESPONSE_MAX_CHARS:
+        return None
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        return None
+    rows = payload.get("aaData") if isinstance(payload, dict) else None
+    if not isinstance(rows, list) or len(rows) > MAX_MISSION_ROWS:
+        return None
+    ids = set()
+    for row in rows:
+        row_id = row.get("IdRapportDefDet") if isinstance(row, dict) else None
+        if isinstance(row_id, int) and not isinstance(row_id, bool):
+            row_id = str(row_id)
+        if not isinstance(row_id, str) or not _ROW_ID.match(row_id):
+            return None
+        ids.add(row_id)
+    return frozenset(ids)
+
+
 @dataclass(frozen=True)
 class RowCreateOutcome:
     sent: bool
@@ -254,6 +335,7 @@ class CanaryPhase(Enum):
     MISSION = "MISSION"
     ROW_WINDOW = "ROW_WINDOW"
     REVIEW = "REVIEW"
+    MANUAL = "MANUAL"
     ABORTED = "ABORTED"
 
 
@@ -358,7 +440,7 @@ def _names_hash(names: tuple) -> Optional[str]:
 
 class ModeNormalCanaryNetworkPolicy:
     """Phased decision engine. Transitions only ever move forward:
-    SEARCH -> MISSION -> (ROW_WINDOW <-> MISSION)* -> REVIEW, and any phase
+    SEARCH -> MISSION -> (ROW_WINDOW <-> MISSION)* -> REVIEW [-> MANUAL], and any phase
     -> ABORTED (terminal). While in SEARCH it is also the lookup policy the
     shared open_verified_mission() drives: search_page_route, search_route,
     begin_search(), authorize_candidate(), begin_index() and
@@ -388,6 +470,11 @@ class ModeNormalCanaryNetworkPolicy:
         self._saved_rows_contract = mission_saved_rows_contract(host)
         self._rubrique_list_contract = rubrique_list_contract(host)
         self._row_create_contract = row_create_contract(host)
+        self._row_update_contract = row_update_contract(host)
+        self._row_delete_contract = row_delete_contract(host)
+        # The rows of this mission's table, from its last good reload: the
+        # only rows the employee's update or delete may name.
+        self._mission_rows: frozenset = frozenset()
         self._armed_row: Optional[int] = None
         self._dropdown_reads = 0
         self._expected_create: Optional[RowCreateExpectation] = None
@@ -547,6 +634,13 @@ class ModeNormalCanaryNetworkPolicy:
             raise CanaryPolicyError("review may be entered only from a clean MISSION phase")
         self._phase = CanaryPhase.REVIEW
 
+    def enter_manual(self) -> None:
+        """REVIEW -> MANUAL, one way: the employee has taken over the
+        window. Never from any other phase, and never after a violation."""
+        if self._phase is not CanaryPhase.REVIEW or self.has_violation or self._candidate is None:
+            raise CanaryPolicyError("manual mode may be entered only from a clean REVIEW phase")
+        self._phase = CanaryPhase.MANUAL
+
     def abort(self) -> None:
         self._phase = CanaryPhase.ABORTED
         self._window_row = None
@@ -558,7 +652,7 @@ class ModeNormalCanaryNetworkPolicy:
 
     def decide(self, facts: RequestFacts) -> PolicyDecision:
         """Never raises. Every denial is recorded; every denial outside
-        REVIEW/ABORTED is also a violation."""
+        REVIEW/MANUAL/ABORTED is also a violation."""
         try:
             allowed, reason, path, lookup = self._evaluate(facts)
         except Exception:
@@ -574,7 +668,7 @@ class ModeNormalCanaryNetworkPolicy:
         )
         self._append(record)
         if (
-            not allowed and self._phase not in (CanaryPhase.REVIEW, CanaryPhase.ABORTED)
+            not allowed and self._phase not in (CanaryPhase.REVIEW, CanaryPhase.MANUAL, CanaryPhase.ABORTED)
             and reason not in _NON_FATAL_DENIALS
         ):
             self._violations.append(reason)
@@ -582,7 +676,7 @@ class ModeNormalCanaryNetworkPolicy:
         if not (allowed and isinstance(lookup, PolicyDecision)):
             lookup = PolicyDecision(False)
         return PolicyDecision(allowed, lookup.redirect_to, record, inert=lookup.inert,
-                              capture_body=allowed and reason == ROW_CREATE)
+                              capture_body=allowed and reason in _CAPTURED_ANSWERS)
 
     def _evaluate(self, facts: RequestFacts) -> tuple:
         """(allowed, reason, path, lookup decision or None). Only a lookup
@@ -613,6 +707,11 @@ class ModeNormalCanaryNetworkPolicy:
         if canonical is None:
             return False, "UNCANONICAL_PATH", raw_path, None
         path = canonical.path
+        # The one blocklisted path a person may use, in MANUAL only: the
+        # employee's own Enregistrer click. Never the agent's (the agent
+        # does not act once MANUAL is entered), never any other phase.
+        if self._phase is CanaryPhase.MANUAL and path == HUMAN_SAVE_PATH and self._human_save(facts):
+            return True, HUMAN_SAVE, path, None
         if is_permanently_blocked(path):
             return False, "FINAL_ENDPOINT", path, None
         if any(marker in path.lower() for marker in _CHARGE_SPLIT_PATH_MARKERS):
@@ -648,14 +747,22 @@ class ModeNormalCanaryNetworkPolicy:
         if self._phase is CanaryPhase.REVIEW:
             return False, "REVIEW_ONLY_STATIC", path, None
 
-        mission_page_live = self._phase in (CanaryPhase.MISSION, CanaryPhase.ROW_WINDOW) or (
+        mission_page_live = self._phase in (CanaryPhase.MISSION, CanaryPhase.ROW_WINDOW, CanaryPhase.MANUAL) or (
             self._phase is CanaryPhase.SEARCH and self._lookup.index_loaded
         )
         if mission_page_live:
             reason = self._mission_read(facts, method)
             if reason is not None:
                 return True, reason, path, None
-        if self._phase is CanaryPhase.MISSION and self._armed_row is not None and self._dropdown_read(facts, method):
+        if self._phase is CanaryPhase.MANUAL:
+            reason = self._human_row_change(facts, method)
+            if reason is not None:
+                return True, reason, path, None
+            return False, "MANUAL_NOT_ADMITTED", path, None
+        if (
+            self._phase is CanaryPhase.MISSION and self._armed_row is not None and self._dropdown_reads < 1
+            and self._is_dropdown_read(facts, method)
+        ):
             self._dropdown_reads += 1
             return True, RUBRIQUE_LIST_READ, path, None
 
@@ -713,7 +820,80 @@ class ModeNormalCanaryNetworkPolicy:
             return None
         if fields != [("IdMission", str(self._candidate.id_mission))]:
             return None
-        return "MISSION_SAVED_ROWS_READ"
+        return MISSION_SAVED_ROWS_READ
+
+    def _human_row_change(self, facts: RequestFacts, method: str) -> Optional[str]:
+        """In MANUAL: the employee's own rubrique dropdown read, row create,
+        update or delete, each in its captured shape and bound to this
+        mission (see the module docstring). None for anything else."""
+        candidate = self._candidate
+        if (
+            candidate is None or facts.is_navigation or facts.resource_type not in WINDOW_RESOURCE_TYPES
+            or method != "POST" or facts.requested_with != "XMLHttpRequest"
+        ):
+            return None
+        if self._is_dropdown_read(facts, method):
+            return HUMAN_RUBRIQUE_LIST_READ
+        if not isinstance(facts.post_data, str) or len(facts.post_data) > HUMAN_ROW_MAX_BODY_CHARS:
+            return None
+        try:
+            if urlsplit(facts.url).query:
+                return None
+            fields = parse_qsl(facts.post_data, keep_blank_values=True, strict_parsing=True)
+        except ValueError:
+            return None
+        names = [name for name, _ in fields]
+        if len(names) != len(set(names)):
+            return None
+        canonical = canonicalize_request(
+            raw_url=facts.url, raw_method=method, raw_content_type=facts.content_type, raw_body=facts.post_data,
+        )
+        if canonical is None:
+            return None
+        body = dict(fields)
+        mission = str(candidate.id_mission)
+
+        def matches(contract: RouteContract, expected: tuple) -> bool:
+            return set(names) == set(expected) and evaluate_request(canonical, (contract,), self._host) is Decision.ALLOW
+
+        if matches(self._row_create_contract, ROW_CREATE_BODY_FIELDS):
+            new_row = body["IdRapportDefDet"] == "" and body["edit"] == "" and body["delete"] == ""
+            return HUMAN_ROW_CREATE if new_row and body["IdMission"] == mission else None
+        if matches(self._row_update_contract, ROW_UPDATE_BODY_FIELDS):
+            known = body["IdRapportDefDet"] in self._mission_rows
+            return HUMAN_ROW_UPDATE if known and body["IdMission"] == mission else None
+        if matches(self._row_delete_contract, ROW_DELETE_BODY_FIELDS):
+            return HUMAN_ROW_DELETE if body["IdRapportDefDet"] in self._mission_rows else None
+        return None
+
+    def _human_save(self, facts: RequestFacts) -> bool:
+        """SinAuto's own EnregistrerMission() post, bound to this mission:
+        main-frame XHR, POST, X-Requested-With, urlencoded, no query; only
+        names of the captured form, each once; IdMission__I and
+        IdSinistre__I equal to the authorized candidate's."""
+        candidate = self._candidate
+        if (
+            candidate is None or not facts.is_main_frame or facts.is_navigation
+            or facts.resource_type not in WINDOW_RESOURCE_TYPES or (facts.method or "").upper() != "POST"
+            or facts.requested_with != "XMLHttpRequest" or not isinstance(facts.post_data, str)
+            or len(facts.post_data) > HUMAN_SAVE_MAX_BODY_CHARS
+            or (facts.content_type or "").split(";")[0].strip().lower() != "application/x-www-form-urlencoded"
+        ):
+            return False
+        try:
+            if urlsplit(facts.url).query:
+                return False
+            fields = parse_qsl(facts.post_data, keep_blank_values=True, strict_parsing=True)
+        except ValueError:
+            return False
+        names = [name for name, _ in fields]
+        if len(names) != len(set(names)) or not set(names) <= MISSION_FORM_FIELD_NAMES:
+            return False
+        values = dict(fields)
+        return (
+            values.get("IdMission__I") == str(candidate.id_mission)
+            and values.get("IdSinistre__I") == str(candidate.id_sinistre)
+        )
 
     def _is_page_favicon(self, facts: RequestFacts, path: str) -> bool:
         """The exact favicon fetch, once the verified index is loaded. Not
@@ -730,11 +910,12 @@ class ModeNormalCanaryNetworkPolicy:
         except ValueError:
             return False
 
-    def _dropdown_read(self, facts: RequestFacts, method: str) -> bool:
-        """The captured rubrique dropdown read, once per armed row:
-        POST, X-Requested-With, no query, no content type, no body."""
+    def _is_dropdown_read(self, facts: RequestFacts, method: str) -> bool:
+        """The captured rubrique dropdown read: POST, X-Requested-With, no
+        query, no content type, no body. (The agent may send one per armed
+        row; the employee, in MANUAL, as many as she opens.)"""
         if (
-            self._dropdown_reads >= 1 or facts.is_navigation or facts.resource_type not in WINDOW_RESOURCE_TYPES
+            facts.is_navigation or facts.resource_type not in WINDOW_RESOURCE_TYPES
             or method != "POST" or facts.requested_with != "XMLHttpRequest" or facts.post_data
             or facts.content_type
         ):
@@ -802,9 +983,23 @@ class ModeNormalCanaryNetworkPolicy:
                 self._create_status = status
 
     def note_body(self, record: object, text: object) -> None:
-        """The admitted create's answer (asked for by capture_body). Kept
-        in memory for the adapter only -- never in evidence."""
-        if not (isinstance(record, EvidenceRecord) and record.reason == ROW_CREATE and record.decision == "ALLOW"):
+        """An admitted answer asked for by capture_body: the agent's
+        create (for the adapter), the table reload (this mission's row
+        ids) and the employee's create (her new row's id). Read in memory
+        only -- never in evidence."""
+        if not (isinstance(record, EvidenceRecord) and record.decision == "ALLOW"):
+            return
+        if record.reason == MISSION_SAVED_ROWS_READ:
+            # Only a good reload names rows; anything else forgets them all.
+            ids = parse_saved_row_ids(text) if record.status == 200 else None
+            self._mission_rows = ids if ids is not None else frozenset()
+            return
+        if record.reason == HUMAN_ROW_CREATE:
+            row_id, refusal = parse_row_create_response(text)
+            if record.status == 200 and refusal is None and len(self._mission_rows) < MAX_MISSION_ROWS:
+                self._mission_rows = self._mission_rows | {row_id}
+            return
+        if record.reason != ROW_CREATE:
             return
         if self._create_row_id is not None or self._create_refusal is not None:
             return

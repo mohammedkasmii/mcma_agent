@@ -9,6 +9,15 @@ checks it unconditionally, before any contract is even considered.
 baseline's own block list with no real portal counterpart
 (docs/recovery/PORTAL_CONTRACT.md §8); it is still denied, but by
 default-deny (no reviewed contract exists for it), not by this list.
+
+The list is never shortened and binds the AGENT at every moment. One
+request reaches a listed path without being the agent's: after the
+employee's own "Prendre la main" (mcma.portal.canary_network, phase MANUAL,
+entered only from a clean READY_FOR_HUMAN_REVIEW and one way), her
+Enregistrer click -- SinAuto's own EnregistrerMission() post to
+expertEnregistrerMission, bound to the verified mission and the captured
+form's field names. The agent does not act in the window once MANUAL is
+entered.
 """
 
 from __future__ import annotations

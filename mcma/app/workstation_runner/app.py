@@ -39,6 +39,7 @@ from mcma.app.workstation_runner.session_store import (
     select_production_crypto_backend as select_session_crypto_backend,
 )
 from mcma.app.workstation_runner.sessions import VerificationScheduler, WorkstationSessionManager
+from mcma.app.workstation_runner.takeover import HumanTakeoverGate, run_with_takeover
 from mcma.core.mutex import MutexAcquisitionError, create_single_instance_mutex
 from mcma.core.client_certificate import ClientCertificateError
 from mcma.app.workstation_runner.protocol import EXECUTION_PROFILE_MODE_NORMAL_GOLDEN_CANARY
@@ -467,6 +468,8 @@ def _run_with_mutex_held(config: RunnerConfig | None) -> int:
     # _perform_execute_write above, and the generic writer's loopback/mock
     # protections, are untouched.
     _canary_logger = logging.getLogger("mcma.runner.canary")
+    # The runner log records every takeover transition (fixed event names).
+    takeover_gate = HumanTakeoverGate(on_log=lambda event: log_event(_canary_logger, event))
 
     def _canary_evidence_dir() -> Path:
         return default_sessions_dir().parent / "canary_evidence"
@@ -487,7 +490,7 @@ def _run_with_mutex_held(config: RunnerConfig | None) -> int:
         log_event(
             _canary_logger, "canary_finished", outcome=evidence.get("outcome"),
             reason=evidence.get("reason"), rows_written=evidence.get("rows_written"),
-            records=len(evidence.get("records") or ()),
+            records=len(evidence.get("records") or ()), takeover=evidence.get("takeover"),
         )
 
     async def _perform_canary_write(
@@ -517,16 +520,23 @@ def _run_with_mutex_held(config: RunnerConfig | None) -> int:
             ),
             form_field_intents=tuple(plan.form_field_intents),
         )
-        return await run_mode_normal_golden_canary(
-            storage_state,
-            expected_identity=expected_identity,
-            writer_plan=writer_plan,
-            writer_account=_writer_account_for(account_id),
-            permit=permit,
-            on_ready_for_review=on_ready_for_review,
-            on_phase=on_phase,
-            on_evidence=_record_canary_evidence,
-        )
+
+        async def _canary(ready, takeover) -> str:
+            return await run_mode_normal_golden_canary(
+                storage_state,
+                expected_identity=expected_identity,
+                writer_plan=writer_plan,
+                writer_account=_writer_account_for(account_id),
+                permit=permit,
+                on_ready_for_review=ready,
+                on_phase=on_phase,
+                on_evidence=_record_canary_evidence,
+                takeover=takeover,
+            )
+
+        # "Prendre la main": armed only once on_ready_for_review has
+        # returned, i.e. once central confirmed READY_FOR_HUMAN_REVIEW.
+        return await run_with_takeover(takeover_gate, _canary, on_ready_for_review)
 
     def _select_execute_write(claimed_job):
         profile = getattr(claimed_job, "execution_profile", None)
@@ -544,6 +554,8 @@ def _run_with_mutex_held(config: RunnerConfig | None) -> int:
         )
 
     gui_app = RunnerApp()
+    takeover_gate.bind(gui_app._enqueue_takeover)
+    gui_app.bind_takeover(takeover_gate)
     if resolved_config.server_origin:
         gui_app.prefill_form(resolved_config)
 

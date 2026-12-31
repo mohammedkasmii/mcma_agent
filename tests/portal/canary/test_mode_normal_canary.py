@@ -110,7 +110,7 @@ class FakePermit:
 
 
 def _run(harness, *, plan=None, writer_plan=None, permit=None, account="acct-mcma-oujda",
-         evidence=None, close_on_ready=True, expected=None):
+         evidence=None, close_on_ready=True, expected=None, takeover=None):
     plan = plan or _plan()
     writer_plan = writer_plan or _writer_plan(plan)
     permit = permit or FakePermit(account)
@@ -130,7 +130,7 @@ def _run(harness, *, plan=None, writer_plan=None, permit=None, account="acct-mcm
             writer_account=require_mcma_writer_account(account, entity="MCMA", active=True),
             permit=permit, on_ready_for_review=_on_ready, on_evidence=collected.append,
             launcher=harness.launcher, driver_factory=replay.FakeDriver,
-            abort_hold_seconds=0.01, readback_attempts=2, readback_interval_ms=0,
+            abort_hold_seconds=0.01, readback_attempts=2, readback_interval_ms=0, takeover=takeover,
         )
 
     outcome = asyncio.run(go())
@@ -830,14 +830,22 @@ def test_canary_code_has_no_final_action_charge_write_or_own_request():
                        "$.post", "$.get", ".submit(", "sendBeacon", "continue_(")
     charge_fields = ("MontantChargeMutuelle", "MontantChargeSocietaire")
     final_actions = ("ignore_https_errors", "Valider", "Enregistrer", "Cloture", "Clôture", "ajouterDocument")
+    # The employee's own Enregistrer after "Prendre la main" (MANUAL only):
+    # the network policy names that one path and the captured form's field
+    # names, to ADMIT her click. The agent's own module names neither.
+    human_save = {network_module.HUMAN_SAVE_PATH}
+    form_names = set(network_module.MISSION_FORM_FIELD_NAMES)
     for module in (canary_module, network_module):
         for text in _executable_strings(module):
-            for forbidden in request_senders + final_actions:
+            exempt_final = module is network_module and text in human_save
+            for forbidden in request_senders + (() if exempt_final else final_actions):
                 assert forbidden not in text, (module.__name__, forbidden)
             # The charge split is SinAuto's: only the one read-back script names it.
-            if text != canary_module.READ_CHARGES_JS:
+            if text != canary_module.READ_CHARGES_JS and not (module is network_module and text in form_names):
                 for forbidden in charge_fields:
                     assert forbidden not in text, (module.__name__, forbidden)
+    assert not human_save & set(_executable_strings(canary_module))
+    assert [t for t in _executable_strings(network_module) if "Enregistrer" in t] == [network_module.HUMAN_SAVE_PATH]
     # ... and that script only reads: its only "=" are its two local
     # declarations; no setter, attribute, event or typing.
     script = canary_module.READ_CHARGES_JS
@@ -1003,3 +1011,73 @@ def test_the_locked_results_are_exactly_the_runner_protocol_set():
     from mcma.app.workstation_runner import execute_executor, protocol
     assert canary_module.PART_RESPONSABILITE_LOCKED_RESULTS == set(protocol.PART_RESPONSABILITE_LOCKED_RESULTS)
     assert canary_module.PART_RESPONSABILITE_LOCKED_RESULTS <= execute_executor.WRITER_ALLOWED_RESULTS
+
+
+# --------------------------------------------------------------------- #
+# "Prendre la main": after READY only, the window becomes the employee's
+# (policy MANUAL, one way) and the agent never acts in it again
+# --------------------------------------------------------------------- #
+
+class FakeTakeover:
+    """The runner's button. `pressed` is the employee's click; `started`
+    is the canary's answer. The employee closes the window once she has it."""
+
+    def __init__(self, harness, *, pressed=True, raises=False):
+        self.harness, self.pressed, self.raises = harness, pressed, raises
+        self.consulted_at: list = []          # page.calls length at each consultation
+        self.started_calls = 0
+        self.calls_at_start = None
+
+    def requested(self):
+        self.consulted_at.append(len(self.harness.page.calls))
+        if self.raises:
+            raise RuntimeError("gate unavailable")
+        return self.pressed
+
+    def started(self):
+        self.started_calls += 1
+        self.calls_at_start = list(self.harness.page.calls)
+        self.harness.page.employee_closes()
+
+
+def test_after_review_the_takeover_hands_the_window_over_and_the_agent_stops():
+    harness = replay.Harness()
+    takeover = FakeTakeover(harness)
+    outcome, ready, evidence = _run(harness, close_on_ready=False, takeover=takeover)
+    assert outcome == "READY_FOR_HUMAN_REVIEW" and ready == [True]
+    assert takeover.started_calls == 1
+    # consulted only once the fill was verified (the last agent action is the recalculation) ...
+    assert takeover.calls_at_start[-1] == "recalculate"
+    assert min(takeover.consulted_at) == len(takeover.calls_at_start)
+    # ... and nothing at all afterwards
+    assert harness.page.calls == takeover.calls_at_start
+    assert evidence[-1]["takeover"] == "MANUAL" and evidence[-1]["outcome"] == "READY_FOR_HUMAN_REVIEW"
+    assert len(harness.portal.writes()) == len(_plan().steps)
+    _assert_guarded(harness)
+
+
+@pytest.mark.parametrize("pressed,raises", [(False, False), (True, True)], ids=["not-pressed", "gate-error"])
+def test_without_a_takeover_the_window_stays_consultation_only(pressed, raises):
+    harness = replay.Harness()
+    takeover = FakeTakeover(harness, pressed=pressed, raises=raises)
+    outcome, _, evidence = _run(harness, takeover=takeover)       # the employee just closes it
+    assert outcome == "READY_FOR_HUMAN_REVIEW"
+    assert takeover.started_calls == 0 and evidence[-1]["takeover"] is None
+
+
+@pytest.mark.parametrize("setup,outcome", [
+    (lambda page: page.portal.store_override.update({"7": {"MontantHT": "1300.0000"}}), "WRITE_ABORTED"),
+    (lambda page: page.portal.saved.append(replay.saved_row(1, "7", "999", "240")), "WRITE_ABORTED"),
+    (lambda page: setattr(page, "part", {"count": 1, "tag": "select", "locked": True, "value": "100"}),
+     "PART_RESPONSABILITE_LOCKED_100_PLAN_0"),
+    (lambda page: setattr(page, "part", {"count": 0}), "IDENTITY_FAILED"),
+], ids=["amount-differs", "table-not-empty", "locked-share", "identity"])
+def test_a_failed_run_never_unlocks_the_window(setup, outcome):
+    harness = replay.Harness(setup)
+    takeover = FakeTakeover(harness)                 # the button pressed from the start
+    plan, writer_plan = _part_plan("0")
+    result, ready, evidence = _run(harness, plan=plan, writer_plan=writer_plan, takeover=takeover)
+    assert result == outcome and ready == []
+    assert takeover.consulted_at == [] and takeover.started_calls == 0
+    assert evidence[-1]["takeover"] is None
+    assert not [r for r in evidence[-1]["records"] if r["phase"] == "MANUAL"]

@@ -543,13 +543,15 @@ function ReadyForReviewView({
         <div className={styles.handoff}>
           <p className={styles.handoffTag}>Action requise · Vérification à faire</p>
           <p className={styles.handoffLead}>
-            Remplissage terminé. Vérifiez les saisies dans cette fenêtre de consultation. Pour
-            modifier ou enregistrer le dossier, ouvrez la même mission dans votre navigateur
-            SinAuto habituel.
+            Remplissage terminé. Vérifiez les saisies dans la fenêtre SinAuto ouverte par l'agent.
+            Pour modifier ou enregistrer le dossier, cliquez sur « Prendre la main » dans l'agent
+            du poste : la même fenêtre devient la vôtre, vous pouvez modifier les champs et les
+            rubriques, puis cliquer vous-même sur Enregistrer.
           </p>
           <p className={styles.handoffBody}>
-            Aucune validation finale ni clôture n'a été effectuée automatiquement. Dans cette
-            fenêtre, les modifications et les actions finales sont bloquées.
+            Aucune validation finale ni clôture n'a été effectuée automatiquement. Valider,
+            Soumettre, Clôturer et GED restent bloqués dans cette fenêtre. Une fois la main prise,
+            l'agent n'y agit plus.
           </p>
           {startedAt === null ? null : <p className="t-meta">Démarré à {startedAt}</p>}
         </div>
@@ -557,18 +559,17 @@ function ReadyForReviewView({
         <Section label="Ce qu'il vous reste à faire">
           <ol className={styles.steps}>
             <li className={styles.step}>
-              Relisez les saisies de l'agent dans la fenêtre de consultation.
+              Relisez les saisies de l'agent dans la fenêtre SinAuto ouverte par l'agent.
             </li>
             <li className={styles.step}>
-              Pour toute modification ou l'enregistrement, ouvrez la même mission dans votre
-              navigateur SinAuto habituel.
+              Pour modifier ou enregistrer, cliquez sur « Prendre la main » dans l'agent du poste,
+              puis modifiez les champs ou les rubriques (ajout, correction, suppression) et cliquez
+              vous-même sur Enregistrer dans la même fenêtre.
             </li>
-            <li className={styles.step}>
-              Fermez la fenêtre de consultation lorsque vous avez terminé.
-            </li>
+            <li className={styles.step}>Fermez la fenêtre SinAuto lorsque vous avez terminé.</li>
           </ol>
           <p className={styles.help}>
-            La confirmation vous sera demandée une fois la fenêtre de consultation fermée.
+            La confirmation vous sera demandée une fois la fenêtre SinAuto fermée.
           </p>
         </Section>
 
@@ -626,7 +627,7 @@ function AwaitingConfirmationView({
         <div className={styles.handoff}>
           <p className={styles.handoffTag}>Action requise · Confirmation requise</p>
           <p className={styles.handoffLead}>
-            La fenêtre de consultation est fermée. Confirmez maintenant que votre vérification
+            La fenêtre SinAuto de l'agent est fermée. Confirmez maintenant que votre vérification
             humaine est terminée, ou signalez un problème.
           </p>
           {startedAt === null ? null : <p className="t-meta">Démarré à {startedAt}</p>}

@@ -13,7 +13,8 @@ automation. It is off by default.
 | Rubriques with a confirmed TVA profile: 1, 2, 3, 7, 8, 12, 16, 28 | Any other rubrique, any NeedsReview plan |
 | Visible browser on the paired employee workstation | Headless or server-side execution |
 | One canary at a time, globally | Concurrent executions |
-| Rows + approved header fields + portal-native calculation, then human review | Enregistrer, Valider, Clôture, GED, any final action |
+| Rows + approved header fields + portal-native calculation, then human review | The agent never sends Enregistrer, Valider, Soumettre, Clôture, GED or any final action |
+| After the employee's "Prendre la main": her own field edits, her own rubriques (add, correct, remove) and her own Enregistrer, in the same window | Valider, Soumettre, Clôture, GED (blocked for the pilot, takeover or not) |
 | Charge-split fields read only | Writing `MontantChargeMutuelle` / `MontantChargeSocietaire` |
 
 ## Architecture decision
@@ -137,8 +138,9 @@ A **separate production adapter**, not a relaxation of the generic writer.
     fill.
   - Final endpoints, any path naming a final action (`enregistrer`,
     `valider`, `soumettre`, `cloturer`, a `ged` segment) and charge-split paths
-    are denied at every moment. Enregistrer, Valider, Soumettre, Clôturer and
-    GED stay manual.
+    are denied at every moment of the agent's run. Valider, Soumettre,
+    Clôturer and GED stay blocked even after a takeover. The one exception
+    is the employee's own Enregistrer after "Prendre la main" (below).
   - Before writing, only the DRY_RUN lookup steps, the mission page's own reads
     for the one authorized mission (the empty-body `getMission` form load and
     `listeRapportDefDet` with that `IdMission`) and same-host static
@@ -207,11 +209,72 @@ restart with the canary off cannot finish. It then lands on
   checked inside the claim transaction and re-checked at start.
 - **Lease:** the execution lease is valid before and after every row mutation.
 
+## Prendre la main (employee takeover)
+
+- The workstation runner shows a **Prendre la main** button. It is enabled
+  only once central has confirmed `READY_FOR_HUMAN_REVIEW` for the run (the
+  runner arms it when the job worker's `on_ready_for_review` returns, which
+  happens only on that confirmation). Before that, during the fill, and for
+  any failed, aborted, cancelled or locked-responsibility run, it stays
+  disabled and a click is refused.
+- On click (one way for the run): the canary's network policy moves from
+  `REVIEW` to `MANUAL` and the agent stops acting in the window -- no read,
+  no click, no evaluation, until the window closes. The page is left exactly
+  as it is.
+- In `MANUAL` the window admits only:
+  - same-host static GETs and the page's own reloads for this mission
+    (`getMission`, `listeRapportDefDet`);
+  - her own rubriques, in the shapes captured live (ma4, 2026-12-28), each
+    main-frame XHR, POST, `X-Requested-With`, urlencoded, no query, every
+    field name once:
+    - the rubrique dropdown read (`listeRubriqueFactureDet`), as often as
+      she opens it (`HUMAN_RUBRIQUE_LIST_READ`);
+    - `createRapportDefDet` (`HUMAN_ROW_CREATE`): the eleven captured
+      fields, `IdMission` equal to the verified mission, an empty
+      `IdRapportDefDet`, empty `edit`/`delete`;
+    - `updateRapportDefDet` (`HUMAN_ROW_UPDATE`): the nine captured fields,
+      `IdMission` equal to the verified mission, and an `IdRapportDefDet`
+      this mission's table holds;
+    - `deleteRapportDefDet` (`HUMAN_ROW_DELETE`): the eight captured fields
+      (no `IdMission` -- as captured), and an `IdRapportDefDet` this
+      mission's table holds.
+    "This mission's table" is the row ids of the last `listeRapportDefDet`
+    reload for the verified mission answered with 200 and the captured
+    shape (the guard reads that answer in memory; ids are never put in
+    evidence), plus rows her own creates were answered with. Any other
+    answer forgets every row. Her rubriques and amounts are SinAuto's to
+    check, not the agent's.
+  - the employee's Enregistrer (`HUMAN_SAVE`): SinAuto's own
+    `EnregistrerMission()` post to
+    `/SinAuto_MCMA/expertise/gestionExpert/expertEnregistrerMission` --
+    main-frame XHR, POST, `X-Requested-With`, urlencoded, no query, only
+    the named controls of the captured `#formExpertMission`, each once, with
+    `IdMission__I` and `IdSinistre__I` equal to the verified mission.
+- Everything else stays denied: Valider, Soumettre, Clôturer, GED, other
+  missions, rows of another table, charge-split paths, navigation. The
+  agent itself never updates or deletes a row, in any phase.
+  SinAuto's own locked fields stay locked (the locked PartResponsabilite
+  select has no `name`, so Enregistrer never sends it).
+- `expertEnregistrerMission` stays on the permanent final-endpoint list: the
+  agent can never send it. Only the `MANUAL` branch, entered by the
+  employee's click, admits her request.
+- The runner log records `human_takeover_available`, `_requested`,
+  `_started`, `_ended` (or `_refused`); the evidence file carries
+  `"takeover": "MANUAL"` and the employee's requests as `MANUAL` records.
+- Closing the window leads to the existing confirmation in the application,
+  unchanged.
+- **Pending live evidence:** the Enregistrer request has not been captured
+  live yet. The rule above is built from the captured page code and form
+  markup; confirm it against a capture before the pilot uses the takeover.
+  The row create, update and delete rules are from the live capture; what
+  the live page sends after a delete (ma4 shows two deletes and no table
+  reload) is not known -- any request other than those listed is denied.
+
 ## Outcomes
 
 | Outcome | Meaning | Employee action |
 |---|---|---|
-| `READY_FOR_HUMAN_REVIEW` | Every row created once, confirmed by the portal and read back exactly under its returned row id. Header fields read back. Native calculation ran. Two independent summary reads reconcile TVA and TTC with the plan. The SinAuto window stays open. | Review the visible browser, then perform Enregistrer / Valider / Soumettre / Clôturer manually. |
+| `READY_FOR_HUMAN_REVIEW` | Every row created once, confirmed by the portal and read back exactly under its returned row id. Header fields read back. Native calculation ran. Two independent summary reads reconcile TVA and TTC with the plan. The SinAuto window stays open. | Review the window. To edit or save, click **Prendre la main** in the runner, then edit fields or rubriques and click Enregistrer in the same window. Valider / Soumettre / Clôturer / GED stay blocked. Close the window, then confirm in the application. |
 | `WRITE_ABORTED` | Any mismatch, violation, cancellation, lease loss or browser close. | If anything was typed, the browser stays open (all network blocked) for up to 30 min. Inspect what was written and correct it manually. |
 | `IDENTITY_FAILED` | No single fully matching mission, a form that disagrees, or a workflow other than Mode Normal -- before any mutation. | None. Nothing was written. |
 

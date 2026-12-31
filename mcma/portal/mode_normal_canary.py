@@ -57,6 +57,16 @@ path is WRITE_ABORTED. After an abort that follows a mutation, the visible
 browser is HELD (network fully denied, no further automation) until the
 employee closes it or the hold timeout expires, so the state can be
 reviewed.
+
+Takeover: only while a READY_FOR_HUMAN_REVIEW window is held, the runner's
+"Prendre la main" (TakeoverSignal, armed by the runner only once central
+has confirmed READY_FOR_HUMAN_REVIEW) moves the network policy to MANUAL
+-- one way -- and the agent stops acting in the window for good: no read,
+no click, no evaluation. The page stays as it is; the employee may edit
+what SinAuto lets her edit -- header fields, and the mission's rubriques
+(add, correct, remove) -- and click Enregistrer herself; Valider,
+Soumettre, Cloturer and GED stay blocked. A failed or aborted run never
+consults the signal.
 """
 
 from __future__ import annotations
@@ -65,12 +75,17 @@ import asyncio
 import re
 import time
 from decimal import Decimal, InvalidOperation
-from typing import Awaitable, Callable, Optional
+from typing import Awaitable, Callable, Optional, Protocol
 
 from mcma.domain.enums import FormFieldSelector, RepairWorkflow
 from mcma.domain.rubriques import MODE_NORMAL_TVA_RATES
 from mcma.portal.browser import launch_browser
-from mcma.portal.canary_network import ModeNormalCanaryNetworkPolicy, RowCreateExpectation, install_canary_guard
+from mcma.portal.canary_network import (
+    CanaryPolicyError,
+    ModeNormalCanaryNetworkPolicy,
+    RowCreateExpectation,
+    install_canary_guard,
+)
 from mcma.portal.capabilities import LeaseHandle, portal_origin
 from mcma.portal.identity import ExpectedIdentity
 from mcma.portal.interception import hardened_context_options
@@ -189,6 +204,17 @@ FIELD_TAG_JS = "(sel) => { const el = document.querySelector(sel); return el ? e
 OnReadyForReview = Callable[[], Awaitable[None]]
 OnPhase = Callable[[str], None]
 OnEvidence = Callable[[dict], None]
+TAKEOVER_POLL_SECONDS = 0.25
+TAKEOVER_MANUAL = "MANUAL"
+
+
+class TakeoverSignal(Protocol):
+    """The runner's "Prendre la main" (thread-safe). Consulted only while a
+    READY_FOR_HUMAN_REVIEW window is held."""
+
+    def requested(self) -> bool: ...
+
+    def started(self) -> None: ...  # the window is now the employee's
 
 
 class CanaryAbort(Exception):
@@ -755,6 +781,7 @@ async def run_mode_normal_golden_canary(
     on_ready_for_review: OnReadyForReview,
     on_phase: OnPhase = lambda phase: None,
     on_evidence: OnEvidence = lambda evidence: None,
+    takeover: Optional[TakeoverSignal] = None,
     launcher=launch_browser,
     driver_factory=ModeNormalLiveDriver,
     abort_hold_seconds: float = ABORT_HOLD_SECONDS,
@@ -777,6 +804,7 @@ async def run_mode_normal_golden_canary(
         on_ready_for_review=on_ready_for_review, on_phase=on_phase, on_evidence=on_evidence,
         launcher=launcher, driver_factory=driver_factory, abort_hold_seconds=abort_hold_seconds,
         readback_attempts=readback_attempts, readback_interval_ms=readback_interval_ms, clock=clock,
+        takeover=takeover,
     )
 
 
@@ -797,11 +825,12 @@ async def _run_canary(
     readback_attempts: int,
     readback_interval_ms: int,
     clock: Callable[[], float],
+    takeover: Optional[TakeoverSignal] = None,
 ) -> str:
     """The run itself. `host` is the production host from the entry point
     above; the isolated browser test alone calls this with its loopback
     portal (sinauto_allowed_host's reviewed loopback rule)."""
-    evidence: dict = {"outcome": None, "reason": None, "rows_written": 0, "records": []}
+    evidence: dict = {"outcome": None, "reason": None, "rows_written": 0, "records": [], "takeover": None}
 
     def emit(outcome: str, reason: Optional[str], policy=None, run=None) -> None:
         evidence["outcome"] = outcome
@@ -842,12 +871,49 @@ async def _run_canary(
             except Exception:
                 pass
 
+        def _takeover_requested() -> bool:
+            try:
+                return takeover is not None and takeover.requested() is True
+            except Exception:
+                return False
+
+        async def _hold_for_review() -> None:
+            """The READY window stays open until the employee closes it.
+            If she takes over first, the policy moves to MANUAL (one way)
+            and from then on this loop only waits: no page call at all."""
+            manual = False
+            while not closed.is_set():
+                if not manual and _takeover_requested():
+                    try:
+                        policy.enter_manual()
+                    except CanaryPolicyError:
+                        evidence["takeover"] = "REFUSED"
+                    else:
+                        manual = True
+                        evidence["takeover"] = TAKEOVER_MANUAL
+                        emit(WRITE_OUTCOME_READY_FOR_HUMAN_REVIEW, None, policy, run)
+                        try:
+                            takeover.started()
+                        except Exception:
+                            pass
+                try:
+                    await asyncio.wait_for(closed.wait(), timeout=TAKEOVER_POLL_SECONDS)
+                except asyncio.TimeoutError:
+                    pass
+            # What the employee did in the window -- or tried: a denied
+            # Enregistrer before the takeover -- as safe metadata only.
+            if len(policy.evidence()) != len(evidence["records"]):
+                emit(WRITE_OUTCOME_READY_FOR_HUMAN_REVIEW, None, policy, run)
+
         async def _hold_if_mutated() -> None:
             if run is not None and run.mutated and not closed.is_set():
                 try:
                     await asyncio.wait_for(closed.wait(), timeout=abort_hold_seconds)
                 except asyncio.TimeoutError:
                     pass
+                # anything attempted in the held window (all of it denied)
+                if len(policy.evidence()) != len(evidence["records"]):
+                    emit(evidence["outcome"], evidence["reason"], policy, run)
 
         try:
             page = await context.new_page()
@@ -914,7 +980,7 @@ async def _run_canary(
             policy.enter_review()
             emit(WRITE_OUTCOME_READY_FOR_HUMAN_REVIEW, None, policy, run)
             await on_ready_for_review()
-            await closed.wait()
+            await _hold_for_review()
             return WRITE_OUTCOME_READY_FOR_HUMAN_REVIEW
 
         except CanaryAbort as exc:

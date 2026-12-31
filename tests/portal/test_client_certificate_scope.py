@@ -155,6 +155,10 @@ def test_runner_composition_binds_certificate_for_every_worker_operation(tmp_pat
 
         _enqueue_accounts = _enqueue_status
         _enqueue_job_status = _enqueue_status
+        _enqueue_takeover = _enqueue_status
+
+        def bind_takeover(self, gate):
+            captured["takeover"] = gate
 
         def bind_controller(self, controller):
             captured["controller"] = controller
